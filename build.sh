@@ -43,7 +43,7 @@ codesign --force --sign - "$BUILD/test_layout.dylib"
 codesign --force --sign - "$LIBRARY"
 
 cp "$ROOT/app/Info.plist" "$APP/Contents/"
-cp "$ROOT/app/AppIcon.icns" "$APP/Contents/Resources/"
+cp "$ROOT/app/AppIcon.icns" "$ROOT/app/Assets.car" "$APP/Contents/Resources/"
 cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE.txt"
 "$SWIFTC" "${SWIFT[@]}" "$ROOT"/app/*.swift -o "$APP/Contents/MacOS/PDC Align"
 
