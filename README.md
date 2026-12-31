@@ -14,6 +14,10 @@ While it imports audio, Live asks its audio engine for something hundreds of tim
 
 You can turn it off in **Settings → Faster project loading**.
 
+## What it does to Live
+
+Nothing on disk. While Live runs, PDC Align redirects up to 55 function pointers in memory to its own code, which corrects the song position and speeds up loading. Live's own code is not rewritten. [docs/TECHNICAL.md](docs/TECHNICAL.md) explains every change step by step, with an example in numbers.
+
 ## What works
 
 | | Status |
@@ -66,8 +70,6 @@ No network access, no telemetry, and no license data is read. The app writes onl
 ## Reporting problems
 
 Please include your macOS version, the plugin and its format, the device before it and its latency, and `status.txt` and `macOS.log` from the folder above. The log contains file paths, so remove your user name first. Do not upload any Ableton files.
-
-How it works: [docs/TECHNICAL.md](docs/TECHNICAL.md).
 
 ## Credits and license
 
