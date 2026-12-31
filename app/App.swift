@@ -19,14 +19,13 @@ final class Model: ObservableObject {
     @Published var showsSettings = false
 
     let support: Support
-    let profiles: [Profile]
+    let library: URL
     private var deadline = Date.distantPast
 
     init(support: Support = .standard,
-         profiles: [Profile] = Profile.load(
-            from: Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/profiles"))) {
+         library: URL = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/libPDCAlign.dylib")) {
         self.support = support
-        self.profiles = profiles
+        self.library = library
     }
 
     private var chosen: [String] {
@@ -35,7 +34,7 @@ final class Model: ObservableObject {
     }
 
     func findLives() {
-        lives = LiveApp.installed(profiles: profiles, extra: chosen)
+        lives = LiveApp.installed(extra: chosen)
     }
 
     // MARK: Deciding what a click on the icon or a dropped project means
@@ -46,7 +45,7 @@ final class Model: ObservableObject {
         guard !showWindowOnly, activity == .idle else { return }
         if let running {
             if report != nil, !projects.isEmpty { openProjects(in: running) }
-        } else if lives.count == 1, lives[0].profile != nil {
+        } else if lives.count == 1, lives[0].supported {
             start(lives[0])
         }
     }
@@ -77,7 +76,7 @@ final class Model: ObservableObject {
             return
         }
         do {
-            let library = try live.profile.map { try support.install($0) }
+            let library = live.supported ? try support.install(library) : nil
             let files = projects
             projects = []
             deadline = Date().addingTimeInterval(30)
@@ -101,9 +100,9 @@ final class Model: ObservableObject {
 
     /// Called every second while the window is open.
     func tick() {
-        let found = RunningLive.find(profiles: profiles)
+        let found = RunningLive.find()
         if found != running { running = found }
-        let latest = running.flatMap { support.report(since: $0.started, for: $0.live.profile) }
+        let latest = running.flatMap { support.report(since: $0.started, for: $0.live) }
         if latest != report { report = latest }
 
         switch activity {
@@ -121,7 +120,7 @@ final class Model: ObservableObject {
                 if report?.problem == false { quitSoon() }
             } else if Date() > deadline {
                 activity = .idle
-                guard live.profile != nil else { return }
+                guard live.supported else { return }
                 if running == nil {
                     problem = "Live closed right after starting. The log may say why."
                 } else if live.blocksInsertedLibraries {
@@ -158,7 +157,7 @@ final class Model: ObservableObject {
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.allowedContentTypes = [.applicationBundle]
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        guard let live = LiveApp(url: url, profiles: profiles) else {
+        guard let live = LiveApp(url: url) else {
             problem = "\(url.lastPathComponent) is not Ableton Live."
             return
         }
@@ -268,8 +267,8 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     Text("\(running.live.title) is running without the patch").font(.headline)
-                    if running.live.profile == nil {
-                        Text("This version is not supported yet.").foregroundStyle(.secondary)
+                    if !running.live.supported {
+                        Text("Only Live 12 and 13 are supported.").foregroundStyle(.secondary)
                     }
                 }
             }
@@ -286,14 +285,14 @@ struct ContentView: View {
         }
         ForEach(model.lives) { live in
             // The version that already runs with the patch needs no button.
-            if live.id != model.running?.live.id || (model.report == nil && live.profile != nil) {
+            if live.id != model.running?.live.id || (model.report == nil && live.supported) {
                 LiveButton(live: live, detail: detail(for: live)) { model.start(live) }
             }
         }
     }
 
     private func detail(for live: LiveApp) -> String {
-        if live.profile == nil { return "Not supported yet. Opens without the patch" }
+        if !live.supported { return "Not supported. Opens without the patch" }
         guard let running = model.running else { return "Open with the patch" }
         return running.live.id == live.id ? "Restart with the patch"
                                           : "Quit \(running.live.title) and open this one"
@@ -305,6 +304,7 @@ struct ContentView: View {
                 toggle("VST3 plugins", "vst3")
                 toggle("VST2 plugins", "vst2")
                 toggle("Built-in Live devices", "devices")
+                toggle("Faster project loading", "import_boost")
                 Text("Changes apply the next time Live starts.")
                     .font(.callout).foregroundStyle(.secondary)
                 HStack {

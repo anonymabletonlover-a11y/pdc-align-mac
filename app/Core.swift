@@ -1,55 +1,39 @@
 // PDC Align: everything that is not user interface.
-// Finds Live, matches its build to a profile, installs the library, reads status.
+// Finds Live, installs the library, starts Live with it, reads its status.
 import AppKit
 import Darwin
 
-/// One supported Live build: an exact UUID and the library made for it.
-struct Profile: Equatable {
-    let name: String        // "Live 12.4.15"
-    let uuid: String
-    let library: URL
-
-    static func load(from folder: URL) -> [Profile] {
-        let files = (try? FileManager.default.contentsOfDirectory(
-            at: folder, includingPropertiesForKeys: nil)) ?? []
-        return files.filter { $0.pathExtension == "conf" }.compactMap { file in
-            guard let text = try? String(contentsOf: file, encoding: .utf8) else { return nil }
-            var values: [String: String] = [:]
-            for line in text.split(whereSeparator: \.isNewline) {
-                guard let equals = line.firstIndex(of: "=") else { continue }
-                values[String(line[..<equals])] = String(line[line.index(after: equals)...])
-            }
-            guard let label = values["LABEL"], let uuid = values["UUID"],
-                  let library = values["LIBRARY"] else { return nil }
-            let url = folder.appendingPathComponent((library as NSString).lastPathComponent)
-            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-            let name = label.replacingOccurrences(of: "Ableton ", with: "")
-                .replacingOccurrences(of: ", ARM64", with: "")
-            return Profile(name: name, uuid: uuid.uppercased(), library: url)
-        }.sorted { $0.name > $1.name }
-    }
-}
-
-/// An installed copy of Live. `profile` is nil when the patch does not know it.
+/// An installed copy of Live. The library works out the rest inside Live itself.
 struct LiveApp: Identifiable, Equatable {
     static let bundleID = "com.ableton.live"
+    static let majors = 12...13
     let url: URL
-    let profile: Profile?
+    let version: String     // "12.4.15"
+    let supported: Bool     // Live 12 or 13 with an Apple Silicon build
 
     var id: String { url.path }
     var executable: URL { url.appendingPathComponent("Contents/MacOS/Live") }
-    var fileName: String { url.deletingPathExtension().lastPathComponent }
-    var title: String { profile?.name ?? fileName.replacingOccurrences(of: "Ableton ", with: "") }
+    /// Also how the library names this copy in status.txt.
+    var title: String { "Live \(version)" }
 
-    init?(url: URL, profiles: [Profile]) {
+    init?(url: URL) {
         self.url = url.resolvingSymlinksInPath().standardizedFileURL
-        let binary = self.url.appendingPathComponent("Contents/MacOS/Live")
-        guard FileManager.default.isExecutableFile(atPath: binary.path) else { return nil }
-        let uuid = MachO.arm64UUID(of: binary)
-        profile = profiles.first { $0.uuid == uuid }
+        // Read from the file: Bundle would remember the version from before an update.
+        guard FileManager.default.isExecutableFile(
+                atPath: self.url.appendingPathComponent("Contents/MacOS/Live").path),
+              let data = try? Data(contentsOf: self.url.appendingPathComponent("Contents/Info.plist")),
+              let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              info["CFBundleIdentifier"] as? String == Self.bundleID,
+              let full = info["CFBundleShortVersionString"] as? String,
+              let version = full.split(separator: " ").first.map(String.init) else { return nil }
+        self.version = version
+        let major = Int(version.prefix { $0.isNumber }) ?? 0
+        let architectures = Bundle(url: self.url)?.executableArchitectures ?? []
+        supported = Self.majors.contains(major) &&
+            architectures.contains(NSNumber(value: NSBundleExecutableArchitectureARM64))
     }
 
-    static func installed(profiles: [Profile], extra: [String]) -> [LiveApp] {
+    static func installed(extra: [String]) -> [LiveApp] {
         var candidates = NSWorkspace.shared.urlsForApplications(withBundleIdentifier: bundleID)
         let home = FileManager.default.homeDirectoryForCurrentUser
         for folder in [URL(fileURLWithPath: "/Applications"), home.appendingPathComponent("Applications")] {
@@ -62,7 +46,7 @@ struct LiveApp: Identifiable, Equatable {
         candidates += extra.map { URL(fileURLWithPath: $0) }
         var seen = Set<String>()
         return candidates.filter { !$0.path.contains("/.Trash/") }
-            .compactMap { LiveApp(url: $0, profiles: profiles) }
+            .compactMap { LiveApp(url: $0) }
             .filter { seen.insert($0.id).inserted }
             .sorted { $0.title.localizedStandardCompare($1.title) == .orderedDescending }
     }
@@ -80,51 +64,6 @@ struct LiveApp: Identifiable, Equatable {
         let rights = values[kSecCodeInfoEntitlementsDict as String] as? [String: Any] ?? [:]
         func has(_ key: String) -> Bool { rights["com.apple.security.cs." + key] as? Bool == true }
         return !(has("allow-dyld-environment-variables") && has("disable-library-validation"))
-    }
-}
-
-/// Reads only LC_UUID of the ARM64 slice, from a thin or a universal binary.
-enum MachO {
-    private static let arm64: UInt32 = 0x0100_000c
-
-    static func arm64UUID(of file: URL) -> String? {
-        guard let data = try? Data(contentsOf: file, options: .alwaysMapped) else { return nil }
-        func word(_ offset: Int) -> UInt32? {
-            guard offset >= 0, offset + 4 <= data.count else { return nil }
-            return data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self) }
-        }
-        func big(_ offset: Int) -> Int? { word(offset).map { Int(UInt32(bigEndian: $0)) } }
-
-        var start: Int?
-        switch word(0).map({ UInt32(bigEndian: $0) }) {
-        case 0xcafe_babe?, 0xcafe_babf?:
-            let wide = big(0) == 0xcafe_babf
-            for index in 0..<min(big(4) ?? 0, 32) {
-                let entry = 8 + index * (wide ? 32 : 20)
-                guard big(entry) == Int(arm64) else { continue }
-                if wide {
-                    guard let high = big(entry + 8), let low = big(entry + 12) else { return nil }
-                    start = high << 32 | low
-                } else {
-                    start = big(entry + 8)
-                }
-                break
-            }
-        default:
-            start = 0
-        }
-        guard let start, word(start) == 0xfeed_facf, word(start + 4) == arm64,
-              let commands = word(start + 16) else { return nil }
-        var offset = start + 32
-        for _ in 0..<min(commands, 4096) {
-            guard let command = word(offset), let size = word(offset + 4), size >= 8 else { return nil }
-            if command == 0x1b, size >= 24, offset + 24 <= data.count {
-                let bytes = [UInt8](data[(offset + 8)..<(offset + 24)])
-                return NSUUID(uuidBytes: bytes).uuidString
-            }
-            offset += Int(size)
-        }
-        return nil
     }
 }
 
@@ -167,11 +106,11 @@ struct Support {
     var log: URL { folder.appendingPathComponent("macOS.log") }
     var settings: URL { folder.appendingPathComponent("settings.ini") }
 
-    /// Each profile keeps its own file, so switching Live versions reinstalls nothing.
-    func install(_ profile: Profile) throws -> URL {
+    /// One library serves every supported version of Live.
+    func install(_ library: URL) throws -> URL {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let target = folder.appendingPathComponent(profile.library.lastPathComponent)
-        let wanted = try Data(contentsOf: profile.library)
+        let target = folder.appendingPathComponent("libPDCAlign.dylib")
+        let wanted = try Data(contentsOf: library)
         if (try? Data(contentsOf: target)) != wanted {
             try wanted.write(to: target, options: .atomic)
         }
@@ -182,13 +121,12 @@ struct Support {
     }
 
     /// The report counts only if it was written by this very process.
-    func report(since start: Date, for profile: Profile?) -> PatchReport? {
-        guard let profile,
-              let changed = (try? FileManager.default.attributesOfItem(atPath: status.path))?[.modificationDate] as? Date,
+    func report(since start: Date, for live: LiveApp) -> PatchReport? {
+        guard let changed = (try? FileManager.default.attributesOfItem(atPath: status.path))?[.modificationDate] as? Date,
               changed >= start,
               let text = try? String(contentsOf: status, encoding: .utf8) else { return nil }
         let report = PatchReport(text: text)
-        return report.target.hasPrefix(profile.name + " ") ? report : nil
+        return report.target.hasPrefix(live.title + " ") ? report : nil
     }
 
     static let defaults = """
@@ -196,6 +134,7 @@ struct Support {
     vst3 = true
     vst2 = true
     devices = true
+    import_boost = true
 
     """
 
@@ -249,10 +188,10 @@ struct RunningLive: Equatable {
     let live: LiveApp
     let started: Date
 
-    static func find(profiles: [Profile]) -> RunningLive? {
+    static func find() -> RunningLive? {
         for app in NSRunningApplication.runningApplications(withBundleIdentifier: LiveApp.bundleID)
         where !app.isTerminated {
-            if let url = app.bundleURL, let live = LiveApp(url: url, profiles: profiles),
+            if let url = app.bundleURL, let live = LiveApp(url: url),
                let started = startTime(of: app.processIdentifier) {
                 return RunningLive(app: app, live: live, started: started)
             }
