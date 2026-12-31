@@ -1,11 +1,14 @@
-// PDC Align 1.3.2-macOS — VST2/VST3 and synchronized stock-device transport.
-// The original algorithm is MIT licensed; see LICENSE.txt.
+// PDC Align - VST2/VST3 and synchronized stock-device transport for Live 12 and 13.
+// The original algorithm is MIT licensed; see LICENSE.
 //
-// This target deliberately changes no executable instructions. It replaces only
+// This library deliberately changes no executable instructions. It replaces only
 // verified virtual-function and resolved callback entries. Live's transport
 // arrays and scheduler pointers are restored after every original call.
-// A UUID mismatch leaves the process untouched.
+// Where those entries are is found at run time; see live_layout.h. A part that is
+// not recognized in the running build is left untouched.
 
+#include "import_boost.h"
+#include "live_layout.h"
 #include "transport.h"
 
 #include <mach-o/dyld.h>
@@ -32,78 +35,16 @@
 
 namespace {
 
-constexpr const char* kVersion = "1.3.2-macOS";
+constexpr const char* kVersion = "1.1.0";
 
-// Static virtual addresses in the ARM64 slice, not file offsets. Each build is
-// bound to one exact Mach-O UUID; no address is shared across profiles unless
-// the corresponding instruction and object layout have been verified.
-constexpr const char* kTarget = "Live 12.4.15 ARM64";
-constexpr uintptr_t kVst3Vtable       = 0x106b0c680;
-constexpr uintptr_t kVst2Vtable       = 0x106b0b388;
-constexpr uintptr_t kUnitVtable       = 0x106b27b68;
-constexpr uintptr_t kVst3InfoVtable   = 0x106b32618;
-constexpr uintptr_t kVst2InfoVtable   = 0x106b343c0;
-constexpr uintptr_t kVst3Process      = 0x10307f1fc;
-constexpr uintptr_t kVst2Process      = 0x10308bfdc;
-constexpr uintptr_t kUnitConnect      = 0x103213a10;
-constexpr uintptr_t kUnitDisconnect   = 0x103213d5c;
-constexpr uintptr_t kUnitLatency      = 0x10255d8c8;
-constexpr uintptr_t kBlockLength      = 0x10306c358;
-
-constexpr uintptr_t kKitUnitVtable       = 0x106aa97a8;
-constexpr uintptr_t kAutoPanUnitVtable   = 0x106a98230;
-constexpr uintptr_t kAutoFilterUnitVtable= 0x106a96508;
-constexpr uintptr_t kAutoShiftUnitVtable = 0x106a9ae20;
-constexpr uintptr_t kPhaserUnitVtable    = 0x106ae7cc0;
-constexpr uintptr_t kHolderVtable        = 0x1069a8d88;
-constexpr uintptr_t kModuleListFunction  = 0x1023e077c;
-constexpr uintptr_t kClockRead           = 0x101b677a0;
-constexpr uintptr_t kTextStart           = 0x100001d00;
-constexpr uintptr_t kTextSize            = 0x05626628;
-
-constexpr int kProcessSlot = 21;
-constexpr int kConnectSlot = 23;
-constexpr int kDisconnectSlot = 24;
-constexpr int kLatencySlot = 56;
-
-constexpr uintptr_t kUnitToDevice = 0x190;
-constexpr uintptr_t kDeviceToModel = 0x1d8;
 constexpr uintptr_t kModelToSlot = 0x18;
-constexpr uintptr_t kVst3Provider = 0x0c80;
-constexpr uintptr_t kVst2Provider = 0x2070;
-constexpr uintptr_t kProviderCurrent = 0x28;
-constexpr uintptr_t kVst3AraPosition = 0;
-
 constexpr uintptr_t kUnitToModule1 = 0x188;
 constexpr uintptr_t kUnitToModule2 = 0x190;
 constexpr uintptr_t kModuleToList = 0x0c8;
 constexpr uintptr_t kHolderToProcessor = 0x18;
-constexpr int kModuleListSlot = 67;
-
 constexpr uintptr_t kProcessorScheduler = 0x30;
-constexpr uintptr_t kSchedulerTime = 0x1a0;
-constexpr uintptr_t kSchedulerValid = 0x1b0;
-constexpr uintptr_t kSchedulerParent = 0x220;
-constexpr uintptr_t kSchedulerDomain = 0x430;
-constexpr uintptr_t kClockBeatsPerSample = 0x30;
-constexpr uintptr_t kClockPlaying = 0x68;
-constexpr uintptr_t kClockPosition = 0x70;
-constexpr uintptr_t kClockPositionCopy = 0x80;
-// Live 12 has no separate positionSamples field. Its free-running position,
-// sample time and anchors follow the position copy directly.
-constexpr uintptr_t kClockPositionSamples = 0;
-constexpr uintptr_t kClockFreePosition = 0x88;
-constexpr uintptr_t kClockTime = 0x98;
-constexpr uintptr_t kClockAnchorTime = 0xa8;
-constexpr uintptr_t kClockAnchorPosition = 0xb0;
-constexpr uintptr_t kClockSize = 0xb8;
 
-const unsigned char kExpectedUuid[16] = {
-    0xfd, 0xab, 0x9d, 0xdf, 0x95, 0x88, 0x3f, 0x24,
-    0xa6, 0xc3, 0x72, 0x97, 0x63, 0x71, 0x25, 0xa2
-};
-
-intptr_t g_slide = 0;
+LiveLayout g_live;
 char g_dataDir[1024]{};
 bool g_vst3Installed = false;
 bool g_vst2Installed = false;
@@ -113,9 +54,16 @@ bool g_devicesInstalled = false;
 bool g_enabledVst3 = true;
 bool g_enabledVst2 = true;
 bool g_enabledDevices = true;
+bool g_enabledImport = true;
+bool g_importInstalled = false;
+#ifdef PDC_MEASURE
+bool g_measure = true;
+#else
+bool g_measure = false;
+#endif
 
 inline void* at(uintptr_t staticAddress) {
-    return reinterpret_cast<void*>(staticAddress + g_slide);
+    return reinterpret_cast<void*>(staticAddress + g_live.slide);
 }
 
 inline u64 monotonicMilliseconds() {
@@ -143,6 +91,8 @@ void logLine(const char* format, ...) {
     va_end(arguments);
     std::fprintf(stderr, "[PDC Align] %s\n", message);
     if (!g_dataDir[0])
+        makeDirectories();
+    if (!g_dataDir[0])
         return;
     char path[1200];
     std::snprintf(path, sizeof(path), "%s/macOS.log", g_dataDir);
@@ -169,7 +119,8 @@ void loadSettings() {
             std::fputs("; Restart Live after changing this file.\n"
                        "vst3 = true\n"
                        "vst2 = true\n"
-                       "devices = true\n", file);
+                       "devices = true\n"
+                       "import_boost = true\n", file);
             std::fclose(file);
         }
         return;
@@ -192,6 +143,10 @@ void loadSettings() {
             g_enabledVst2 = value();
         else if (!std::strcmp(line, "devices") || !std::strcmp(line, "devices "))
             g_enabledDevices = value();
+        else if (!std::strcmp(line, "import_boost") || !std::strcmp(line, "import_boost "))
+            g_enabledImport = value();
+        else if (!std::strcmp(line, "loading_diagnostics") || !std::strcmp(line, "loading_diagnostics "))
+            g_measure = value();
     }
     std::fclose(file);
 }
@@ -231,64 +186,14 @@ uintptr_t classOf(const void* object) {
     if (!safeRead(object, &table, sizeof(table)))
         return 0;
     const uintptr_t value = reinterpret_cast<uintptr_t>(table);
-    return value >= static_cast<uintptr_t>(g_slide) ?
-               static_cast<uintptr_t>(value - g_slide) : 0;
+    return value >= static_cast<uintptr_t>(g_live.slide) ?
+               static_cast<uintptr_t>(value - g_live.slide) : 0;
 }
 
 bool isLiveText(const void* function) {
     const uintptr_t value = reinterpret_cast<uintptr_t>(function);
-    const uintptr_t begin = reinterpret_cast<uintptr_t>(at(kTextStart));
-    return value >= begin && value < begin + kTextSize;
-}
-
-void formatUuid(const u8* bytes, char out[37]) {
-    static const char digits[] = "0123456789ABCDEF";
-    int source = 0, destination = 0;
-    for (int group = 0; group < 5; ++group) {
-        const int lengths[5] = {4, 2, 2, 2, 6};
-        for (int i = 0; i < lengths[group]; ++i) {
-            const u8 value = bytes[source++];
-            out[destination++] = digits[value >> 4];
-            out[destination++] = digits[value & 15];
-        }
-        if (group != 4)
-            out[destination++] = '-';
-    }
-    out[destination] = 0;
-}
-
-const u8* imageUuid(uint32_t image) {
-    const auto* header = reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(image));
-    if (!header || header->magic != MH_MAGIC_64 || header->cputype != CPU_TYPE_ARM64)
-        return nullptr;
-    const auto* command = reinterpret_cast<const load_command*>(header + 1);
-    for (uint32_t i = 0; i < header->ncmds && command->cmdsize; ++i) {
-        if (command->cmd == LC_UUID && command->cmdsize >= sizeof(uuid_command))
-            return reinterpret_cast<const uuid_command*>(command)->uuid;
-        command = reinterpret_cast<const load_command*>(
-            reinterpret_cast<const u8*>(command) + command->cmdsize);
-    }
-    return nullptr;
-}
-
-// A launcher or a child process can make image zero different from Live.
-// Select the actual image by UUID instead of assuming image zero is Live.
-uint32_t findTargetImage() {
-    const uint32_t images = _dyld_image_count();
-    for (uint32_t image = 0; image < images; ++image) {
-        const u8* uuid = imageUuid(image);
-        if (uuid && !std::memcmp(uuid, kExpectedUuid, sizeof(kExpectedUuid)))
-            return image;
-    }
-    return std::numeric_limits<uint32_t>::max();
-}
-
-// Live's helper processes inherit DYLD_INSERT_LIBRARIES. They are not a failed
-// launch, so they should not touch the log. A process named Live still reports.
-bool isHelperProcess() {
-    const char* name = getprogname();
-    return name && std::strcmp(name, "Live") &&
-           findTargetImage() == std::numeric_limits<uint32_t>::max();
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(at(g_live.textStart));
+    return value >= begin && value < begin + g_live.textSize;
 }
 
 // This library is already loaded into Live. Programs that Live or a plugin
@@ -297,7 +202,7 @@ bool isHelperProcess() {
 void keepFromChildren() {
     const char* list = getenv("DYLD_INSERT_LIBRARIES");
     Dl_info self{};
-    if (!list || !dladdr(reinterpret_cast<const void*>(&kExpectedUuid), &self) || !self.dli_fname)
+    if (!list || !dladdr(reinterpret_cast<const void*>(&g_live), &self) || !self.dli_fname)
         return;
     std::string rest;
     for (const char* entry = list; ; ) {
@@ -316,43 +221,6 @@ void keepFromChildren() {
         unsetenv("DYLD_INSERT_LIBRARIES");
     else
         setenv("DYLD_INSERT_LIBRARIES", rest.c_str(), 1);
-}
-
-bool validateImage() {
-    const uint32_t targetImage = findTargetImage();
-    const uint32_t images = _dyld_image_count();
-    char mainUuid[37] = "none";
-    if (const u8* uuid = imageUuid(0))
-        formatUuid(uuid, mainUuid);
-
-    if (targetImage == std::numeric_limits<uint32_t>::max()) {
-        const char* mainName = _dyld_get_image_name(0);
-        logLine("Live target UUID is absent from %u images; main image '%s' has UUID %s; nothing was changed",
-                images, mainName ? mainName : "(unknown)", mainUuid);
-        return false;
-    }
-
-    g_slide = _dyld_get_image_vmaddr_slide(targetImage);
-    const char* targetName = _dyld_get_image_name(targetImage);
-    logLine("matched Live image %u: %s", targetImage, targetName ? targetName : "(unknown)");
-
-    struct Expected { uintptr_t table, function; int slot; const char* name; };
-    const Expected expected[] = {
-        {kVst3Vtable, kVst3Process, kProcessSlot, "VST3 process"},
-        {kVst2Vtable, kVst2Process, kProcessSlot, "VST2 process"},
-        {kUnitVtable, kUnitConnect, kConnectSlot, "unit connect"},
-        {kUnitVtable, kUnitDisconnect, kDisconnectSlot, "unit disconnect"},
-        {kUnitVtable, kUnitLatency, kLatencySlot, "unit latency"},
-    };
-    for (const auto& item : expected) {
-        void* actual = nullptr;
-        if (!safeRead(at(item.table + 8 * item.slot), &actual, sizeof(actual)) ||
-            actual != at(item.function)) {
-            logLine("validation failed for %s; nothing was changed", item.name);
-            return false;
-        }
-    }
-    return true;
 }
 
 bool swapPointer(void* where, void* expected, void* replacement, const char* name) {
@@ -490,19 +358,11 @@ struct Shared {
 };
 
 enum PluginType : u32 { kVst3 = 1, kVst2 = 2, kLiveDevice = 16 };
-constexpr int kDeviceKinds = 8;
 
 using FnObj = void (*)(void*);
 using FnInit = void (*)(void*, void*);
 
 struct DeviceKind {
-    const char* label;
-    uintptr_t vtable;
-    uintptr_t process, processGot;
-    uintptr_t init, initGot;
-    uintptr_t jump, jumpGot;
-    uintptr_t tempo, tempoGot;
-    uintptr_t transport, transportGot;
     FnObj originalProcess = nullptr;
     FnInit originalInit = nullptr;
     FnObj originalJump = nullptr;
@@ -510,27 +370,7 @@ struct DeviceKind {
     FnObj originalTransport = nullptr;
     bool installed = false;
 };
-
-// Itanium vtable address points and resolved __DATA_CONST callback entries.
-// Every pair is checked again in the running process before it is replaced.
-DeviceKind g_deviceKind[kDeviceKinds] = {
-    {"Auto Pan-Tremolo", 0x1069b28c0, 0x101d7024c, 0x106711f90, 0x101d6f7d0, 0x106711f78,
-     0x101d7a174, 0x10673c248, 0x101d7a118, 0x10673c250, 0x101d7a144, 0x10673c268},
-    {"Auto Filter", 0x1069b2848, 0x101d6e8b4, 0x106711c58, 0x101d6de8c, 0x106711c40,
-     0x101d78204, 0x10673c068, 0x101d781a0, 0x10673c070, 0x101d781d0, 0x10673c088},
-    {"Phaser-Flanger", 0x1069c1020, 0x10203f60c, 0x106711df8, 0x10203ebe4, 0x106711de0,
-     0x10204342c, 0x10673c158, 0x1020433c8, 0x10673c160, 0x1020433f8, 0x10673c178},
-    {"Echo", 0x1069b84f8, 0x101ea4118, 0x106711c98, 0x101ea3718, 0x106711c80,
-     0x101eb3910, 0x10673c090, 0x101eb38b4, 0x10673c098, 0x101eb38e0, 0x10673c0b0},
-    {"Delay", 0x1069b51b8, 0x101dfa958, 0x106711d68, 0x101df9f2c, 0x106711d50,
-     0x101dfc8c8, 0x10673c108, 0x101dfc864, 0x10673c110, 0x101dfc894, 0x10673c128},
-    {"Roar", 0x1069c1350, 0x102063b0c, 0x106711d20, 0x102063028, 0x106711d08,
-     0x102070ea8, 0x10673c0e0, 0x102070e44, 0x10673c0e8, 0x102070e74, 0x10673c100},
-    {"Shifter", 0x1069c14a0, 0x10206850c, 0x106711f08, 0x102067ae8, 0x106711ef0,
-     0x102076d24, 0x10673c1f8, 0x102076cc0, 0x10673c200, 0x102076cf0, 0x10673c218},
-    {"Auto Shift", 0x1069b2910, 0x101d71b64, 0x106711bc8, 0x101d70fc8, 0x106711bb0,
-     0x101d7ad98, 0x10673c018, 0x101d7ad34, 0x10673c020, 0x101d7ad64, 0x10673c038},
-};
+DeviceKind g_deviceKind[kDeviceKinds];
 
 struct ClockCopy { u8 bytes[0x100]; };
 struct Moment {
@@ -651,7 +491,7 @@ void* infoFromSlot(void* slot) {
 
 bool isInfo(const void* info) {
     const uintptr_t type = classOf(info);
-    return type == kVst3InfoVtable || type == kVst2InfoVtable;
+    return type == g_live.vst3InfoVtable || type == g_live.vst2InfoVtable;
 }
 
 // Values that cannot be a readable, aligned object never reach the kernel.
@@ -722,16 +562,16 @@ void* wrapperFromInfo(void* info, u32& type) {
             if (!readAt(info, offset, handle) || !handle)
                 continue;
             const uintptr_t directType = classOf(handle);
-            if (directType == kVst3Vtable || directType == kVst2Vtable) {
-                type = directType == kVst3Vtable ? kVst3 : kVst2;
+            if (directType == g_live.vst3Vtable || directType == g_live.vst2Vtable) {
+                type = directType == g_live.vst3Vtable ? kVst3 : kVst2;
                 return handle;
             }
             void* wrapper = nullptr;
             if (!safeRead(handle, &wrapper, sizeof(wrapper)) || !wrapper)
                 continue;
             const uintptr_t wrapperType = classOf(wrapper);
-            if (wrapperType == kVst3Vtable || wrapperType == kVst2Vtable) {
-                type = wrapperType == kVst3Vtable ? kVst3 : kVst2;
+            if (wrapperType == g_live.vst3Vtable || wrapperType == g_live.vst2Vtable) {
+                type = wrapperType == g_live.vst3Vtable ? kVst3 : kVst2;
                 return wrapper;
             }
         }
@@ -741,8 +581,8 @@ void* wrapperFromInfo(void* info, u32& type) {
 
 void* findWrapper(void* unit, u32& type, bool deep) {
     void *device = nullptr, *model = nullptr, *slot = nullptr, *info = nullptr;
-    if (!readAt(unit, kUnitToDevice, device) || !device ||
-        !readAt(device, kDeviceToModel, model) || !model)
+    if (!readAt(unit, g_live.unitToDevice, device) || !device ||
+        !readAt(device, g_live.deviceToModel, model) || !model)
         return nullptr;
     if (readAt(model, kModelToSlot, slot) && slot)
         info = infoFromSlot(slot);
@@ -806,7 +646,7 @@ void refresh(Unit& unit, bool resolveLink, bool deep) {
     if (!resolveLink && !unit.record)
         return;
     using FnLatency = i32 (*)(void*);
-    i32 late = reinterpret_cast<FnLatency>(at(kUnitLatency))(unit.object);
+    i32 late = reinterpret_cast<FnLatency>(at(g_live.unitLatency))(unit.object);
     if (late == std::numeric_limits<i32>::min())
         late = unit.latency;
     late = std::max(0, std::min(late, 1 << 22));
@@ -897,7 +737,7 @@ void forgetKitUnit(KitUnit& unit) {
 }
 
 bool isProcessorModule(void* module) {
-    return module && virtualFunction(module, kModuleListSlot) == at(kModuleListFunction);
+    return module && virtualFunction(module, kModuleListSlot) == at(g_live.moduleList);
 }
 
 int findKitProcessors(void* unit, void** processors, int* kinds, bool& foreign) {
@@ -922,7 +762,7 @@ int findKitProcessors(void* unit, void** processors, int* kinds, bool& foreign) 
             void* head[kHolderToProcessor / 8 + 1]{}; // vtable ... processor
             if (!safeRead(entry, &slot, sizeof(slot)) || !slot ||
                 !safeRead(slot, &holder, sizeof(holder)) || !holder ||
-                !safeRead(holder, head, sizeof(head)) || head[0] != at(kHolderVtable))
+                !safeRead(holder, head, sizeof(head)) || head[0] != at(g_live.holderVtable))
                 continue;
             void* processor = head[kHolderToProcessor / 8];
             const uintptr_t type = processor ? classOf(processor) : 0;
@@ -930,7 +770,7 @@ int findKitProcessors(void* unit, void** processors, int* kinds, bool& foreign) 
                 continue;
             bool supported = false;
             for (int kind = 0; kind < kDeviceKinds; ++kind) {
-                if (g_deviceKind[kind].installed && type == g_deviceKind[kind].vtable) {
+                if (g_deviceKind[kind].installed && type == g_live.device[kind].vtable) {
                     processors[found] = processor;
                     kinds[found] = kind;
                     ++found;
@@ -950,7 +790,7 @@ void refreshKit(KitUnit& unit, bool resolveLinks) {
     if (!resolveLinks && !unit.count)
         return;
     using FnLatency = i32 (*)(void*);
-    i32 late = reinterpret_cast<FnLatency>(at(kUnitLatency))(unit.object);
+    i32 late = reinterpret_cast<FnLatency>(at(g_live.unitLatency))(unit.object);
     if (late == std::numeric_limits<i32>::min())
         late = unit.latency;
     late = std::max(0, std::min(late, 1 << 22));
@@ -989,7 +829,7 @@ void refreshKit(KitUnit& unit, bool resolveLinks) {
                 continue;
             }
             unit.links[unit.count++] = {processors[j], record, false};
-            logLine("linked built-in %s processor %p", g_deviceKind[kinds[j]].label, processors[j]);
+            logLine("linked built-in %s processor %p", kDeviceLabels[kinds[j]], processors[j]);
         }
     }
 
@@ -1001,7 +841,7 @@ void refreshKit(KitUnit& unit, bool resolveLinks) {
         if (!unit.links[i].announced && loadShared(&record->runs)) {
             unit.links[i].announced = true;
             logLine("correcting built-in %s processor %p at %d samples",
-                    g_deviceKind[record->type - kLiveDevice].label, unit.links[i].processor, late);
+                    kDeviceLabels[record->type - kLiveDevice], unit.links[i].processor, late);
         }
     }
 }
@@ -1019,15 +859,17 @@ void writeStatus() {
     if (!file)
         return;
     std::fprintf(file,
-                 "PDC Align %s\nTarget: %s\n\n"
-                 "VST3 hook: %s\nVST2 hook: %s\nUnit hook: %s\nBuilt-in devices: %s\n\n"
+                 "PDC Align %s\nTarget: %s ARM64\n\n"
+                 "VST3 hook: %s\nVST2 hook: %s\nUnit hook: %s\nBuilt-in devices: %s\n"
+                 "Fast project loading: %s\n\n"
                  "Latency before   Device\n(samples)\n",
-                 kVersion, kTarget,
+                 kVersion, g_live.name,
                  g_vst3Installed ? "installed" : (g_enabledVst3 ? "FAILED" : "disabled"),
                  g_vst2Installed ? "installed" : (g_enabledVst2 ? "FAILED" : "disabled"),
                  g_unitInstalled ? "installed" : "FAILED",
                  !g_enabledDevices ? "disabled" :
-                 (g_kitInstalled && g_devicesInstalled ? "transport installed" : "FAILED / partial, see log"));
+                 (g_kitInstalled && g_devicesInstalled ? "transport installed" : "FAILED / partial, see log"),
+                 !g_enabledImport ? "disabled" : g_importInstalled ? "installed" : "FAILED");
     int pending = 0;
     for (int i = 0; i < s_unitCount; ++i) {
         const Unit& unit = s_units[i];
@@ -1046,7 +888,7 @@ void writeStatus() {
         for (int j = 0; j < unit.count; ++j) {
             const DeviceRecord* record = unit.links[j].record;
             std::fprintf(file, "%9d        %s (built-in)   %s\n", unit.latency,
-                         g_deviceKind[record->type - kLiveDevice].label,
+                         kDeviceLabels[record->type - kLiveDevice],
                          !unit.latency ? "nothing to correct" :
                          loadShared(&record->runs) ? "transport corrected" : "ready, waiting for sound");
         }
@@ -1075,7 +917,7 @@ void writeStatus() {
 void checkAll() {
     for (int i = 0; i < s_unitCount; ++i) {
         Unit& unit = s_units[i];
-        if (classOf(unit.object) != kUnitVtable) {
+        if (classOf(unit.object) != g_live.unitVtable) {
             forgetUnit(unit);
             --i;
             continue;
@@ -1140,7 +982,7 @@ void added(void* object) {
     unit = Unit{};
     unit.object = object;
     unit.born = s_ticks;
-    if (classOf(object) == kUnitVtable)
+    if (classOf(object) == g_live.unitVtable)
         refresh(unit, true, true);
 }
 
@@ -1163,19 +1005,8 @@ u64 detach(void* object, void* a1, void* a2, void* a3,
     return s_originalDisconnect(object, a1, a2, a3, a4, a5, a6, a7);
 }
 
-struct KitUnitClass {
-    uintptr_t vtable, connect, disconnect;
-    FnUnit originalConnect = nullptr, originalDisconnect = nullptr;
-};
-
-KitUnitClass g_kitClasses[] = {
-    {kKitUnitVtable, 0x102b8ca90, 0x102b8cc14},
-    {kAutoPanUnitVtable, 0x102b05ab4, 0x102b05ae8},
-    {kAutoFilterUnitVtable, 0x102b00a20, 0x102b00a68},
-    {kAutoShiftUnitVtable, 0x102b3d95c, 0x102b3d9c4},
-    {kPhaserUnitVtable, 0x102e6ff24, 0x102e6ffb0},
-};
-constexpr int kKitClassCount = sizeof(g_kitClasses) / sizeof(g_kitClasses[0]);
+struct KitOriginals { FnUnit connect = nullptr, disconnect = nullptr; };
+KitOriginals g_kitOriginals[kKitClassCount];
 
 void addedKit(void* object) {
     Lock lock;
@@ -1201,7 +1032,7 @@ void removedKit(void* object) {
 template<int Unit>
 u64 attachKit(void* object, void* a1, void* a2, void* a3,
               void* a4, void* a5, void* a6, void* a7) {
-    const u64 result = g_kitClasses[Unit].originalConnect(object, a1, a2, a3, a4, a5, a6, a7);
+    const u64 result = g_kitOriginals[Unit].connect(object, a1, a2, a3, a4, a5, a6, a7);
     addedKit(object);
     return result;
 }
@@ -1210,7 +1041,7 @@ template<int Unit>
 u64 detachKit(void* object, void* a1, void* a2, void* a3,
               void* a4, void* a5, void* a6, void* a7) {
     removedKit(object);
-    return g_kitClasses[Unit].originalDisconnect(object, a1, a2, a3, a4, a5, a6, a7);
+    return g_kitOriginals[Unit].disconnect(object, a1, a2, a3, a4, a5, a6, a7);
 }
 
 // A separate trampoline per vtable preserves the correct original even if a
@@ -1234,15 +1065,15 @@ struct FormatOf;
 template<>
 struct FormatOf<Vst3Time> {
     static constexpr u32 type = kVst3;
-    static constexpr uintptr_t provider = kVst3Provider;
-    static constexpr uintptr_t araPosition = kVst3AraPosition;
+    static uintptr_t provider() { return g_live.vst3Provider; }
+    static uintptr_t araPosition() { return g_live.vst3AraPosition; }
 };
 
 template<>
 struct FormatOf<Vst2Time> {
     static constexpr u32 type = kVst2;
-    static constexpr uintptr_t provider = kVst2Provider;
-    static constexpr uintptr_t araPosition = 0;
+    static uintptr_t provider() { return g_live.vst2Provider; }
+    static uintptr_t araPosition() { return 0; }
 };
 
 template<class T>
@@ -1253,11 +1084,11 @@ inline void processBlock(void* plugin, void* second, void* third, void* fourth,
     if (!record || record->type != FormatOf<T>::type)
         return live(plugin, second, third, fourth);
 
-    u8* provider = static_cast<u8*>(plugin) + FormatOf<T>::provider;
-    T& current = valueAt<T>(provider, kProviderCurrent);
-    Entry* list = reinterpret_cast<Entry*>(provider + kProviderCurrent + sizeof(T));
+    u8* provider = static_cast<u8*>(plugin) + FormatOf<T>::provider();
+    T& current = valueAt<T>(provider, g_live.providerCurrent);
+    Entry* list = reinterpret_cast<Entry*>(provider + g_live.providerCurrent + sizeof(T));
     i32& count = valueAt<i32>(provider,
-        kProviderCurrent + sizeof(T) + 128 * sizeof(Entry));
+        g_live.providerCurrent + sizeof(T) + 128 * sizeof(Entry));
     i64& index = valueAt<i64>(provider, 0x10);
     u8& used = valueAt<u8>(provider, 0x0a);
 
@@ -1276,14 +1107,14 @@ inline void processBlock(void* plugin, void* second, void* third, void* fourth,
     if (late <= 0)
         return live(plugin, second, third, fourth);
 
-    if constexpr (FormatOf<T>::araPosition != 0) {
-        if (double* ownPosition = valueAt<double*>(plugin, FormatOf<T>::araPosition)) {
+    if (const uintptr_t place = FormatOf<T>::araPosition()) {
+        if (double* ownPosition = valueAt<double*>(plugin, place)) {
             if (*ownPosition < 1.7e308)
                 return live(plugin, second, third, fourth);
         }
     }
 
-    const i32 blockLength = reinterpret_cast<FnBlockLength>(at(kBlockLength))();
+    const i32 blockLength = reinterpret_cast<FnBlockLength>(at(g_live.blockLength))();
     if (blockLength <= 0)
         return live(plugin, second, third, fourth);
 
@@ -1327,41 +1158,41 @@ using FnClockRead = u8* (*)(void*);
 
 u8* deviceClock(void* device) {
     void* scheduler = valueAt<void*>(device, kProcessorScheduler);
-    return scheduler ? reinterpret_cast<FnClockRead>(at(kClockRead))(scheduler) : nullptr;
+    return scheduler ? reinterpret_cast<FnClockRead>(at(g_live.clockRead))(scheduler) : nullptr;
 }
 
 i64 deviceLead(void* device) {
     u8* scheduler = valueAt<u8*>(device, kProcessorScheduler);
     if (!scheduler)
         return 0;
-    if (u8* parent = valueAt<u8*>(scheduler, kSchedulerParent))
+    if (u8* parent = valueAt<u8*>(scheduler, g_live.schedulerParent))
         scheduler = parent;
-    u8* domain = valueAt<u8*>(scheduler, kSchedulerDomain);
+    u8* domain = valueAt<u8*>(scheduler, g_live.schedulerDomain);
     // OEngineDomain sets state 3 only around Live's per-sample callback.
-    return domain && valueAt<i32>(domain, 0x38) == 3;
+    return domain && valueAt<i32>(domain, g_live.domainState) == 3;
 }
 
 void keepClock(ClockCopy& copy, const u8* clock) {
-    for (uintptr_t i = 0; i < kClockSize; i += 8)
+    for (uintptr_t i = 0; i < g_live.clockSize; i += 8)
         valueAt<u64>(copy.bytes, i) = valueAt<u64>(const_cast<u8*>(clock), i);
 }
 
 void setDeviceClock(ClockCopy& clock, i64 songTime) {
     u8* bytes = clock.bytes;
-    [[maybe_unused]] const i64 step = songTime - valueAt<i64>(bytes, kClockTime);
+    const i64 step = songTime - valueAt<i64>(bytes, g_live.clockTime);
     constexpr double wholeCycles = 40320;
-    double position = valueAt<double>(bytes, kClockBeatsPerSample) *
-                          static_cast<double>(songTime - valueAt<i64>(bytes, kClockAnchorTime)) +
-                      valueAt<double>(bytes, kClockAnchorPosition);
+    double position = valueAt<double>(bytes, g_live.clockBeatsPerSample) *
+                          static_cast<double>(songTime - valueAt<i64>(bytes, g_live.clockAnchorTime)) +
+                      valueAt<double>(bytes, g_live.clockAnchorPosition);
     if (position < 0)
         position -= std::floor(position / wholeCycles) * wholeCycles;
-    valueAt<i64>(bytes, kClockTime) = songTime;
-    valueAt<double>(bytes, kClockFreePosition) = position;
-    if (valueAt<u8>(bytes, kClockPlaying)) {
-        valueAt<double>(bytes, kClockPosition) = position;
-        valueAt<double>(bytes, kClockPositionCopy) = position;
-        if constexpr (kClockPositionSamples != 0) {
-            valueAt<double>(bytes, kClockPositionSamples) += static_cast<double>(step);
+    valueAt<i64>(bytes, g_live.clockTime) = songTime;
+    valueAt<double>(bytes, g_live.clockFreePosition) = position;
+    if (valueAt<u8>(bytes, g_live.clockPlaying)) {
+        valueAt<double>(bytes, g_live.clockPosition) = position;
+        valueAt<double>(bytes, g_live.clockPositionCopy) = position;
+        if (g_live.clockPositionSamples) {
+            valueAt<double>(bytes, g_live.clockPositionSamples) += static_cast<double>(step);
         }
     }
 }
@@ -1370,9 +1201,9 @@ void withDeviceClock(void* device, FnObj live, ClockCopy& clock) {
     i32 valid = 1;
     u8* real = valueAt<u8*>(device, kProcessorScheduler);
     alignas(16) u8 show[0x480]{};
-    valueAt<u8*>(show, kSchedulerTime) = clock.bytes;
-    valueAt<u8*>(show, kSchedulerTime + 8) = clock.bytes;
-    valueAt<i32*>(show, kSchedulerValid) = &valid;
+    valueAt<u8*>(show, g_live.schedulerTime) = clock.bytes;
+    valueAt<u8*>(show, g_live.schedulerTime + 8) = clock.bytes;
+    valueAt<i32*>(show, g_live.schedulerValid) = &valid;
     valueAt<u8*>(device, kProcessorScheduler) = show;
     live(device);
     valueAt<u8*>(device, kProcessorScheduler) = real;
@@ -1422,7 +1253,7 @@ void serviceDevice(DeviceRecord* record, void* device) {
     const u8* clock = deviceClock(device);
     if (!clock)
         return;
-    const i64 now = valueAt<i64>(const_cast<u8*>(clock), kClockTime) - deviceLead(device);
+    const i64 now = valueAt<i64>(const_cast<u8*>(clock), g_live.clockTime) - deviceLead(device);
     const bool fresh = beginDevice<Kind>(record, clock, now);
     const i32 late = std::max(0, loadShared(&record->latency));
     const bool changed = late != record->late;
@@ -1456,7 +1287,7 @@ void deviceMoment(void* device) {
     const u8* clock = deviceClock(device);
     if (!clock)
         return live(device);
-    const i64 now = valueAt<i64>(const_cast<u8*>(clock), kClockTime);
+    const i64 now = valueAt<i64>(const_cast<u8*>(clock), g_live.clockTime);
     if (beginDevice<Kind>(record, clock, now))
         return live(device);
     if (record->late <= 0 && loadShared(&record->latency) <= 0) {
@@ -1504,28 +1335,32 @@ void deviceInit(void* device, void* scheduler) {
 }
 
 bool installUnitHook() {
-    s_originalConnect = reinterpret_cast<FnUnit>(at(kUnitConnect));
-    s_originalDisconnect = reinterpret_cast<FnUnit>(at(kUnitDisconnect));
-    const bool disconnect = swapPointer(at(kUnitVtable + 8 * kDisconnectSlot),
-                                        at(kUnitDisconnect),
+    if (!g_live.units || !(g_live.vst3 || g_live.vst2 || g_live.kit))
+        return false;
+    s_originalConnect = reinterpret_cast<FnUnit>(at(g_live.unitConnect));
+    s_originalDisconnect = reinterpret_cast<FnUnit>(at(g_live.unitDisconnect));
+    const bool disconnect = swapPointer(at(g_live.unitVtable + 8 * kDisconnectSlot),
+                                        at(g_live.unitDisconnect),
                                         reinterpret_cast<void*>(detach),
                                         "unit disconnect");
-    const bool connect = disconnect && swapPointer(at(kUnitVtable + 8 * kConnectSlot),
-                                                   at(kUnitConnect),
+    const bool connect = disconnect && swapPointer(at(g_live.unitVtable + 8 * kConnectSlot),
+                                                   at(g_live.unitConnect),
                                                    reinterpret_cast<void*>(attach),
                                                    "unit connect");
     if (!connect && disconnect) {
         // Restore the first entry if the pair could not be installed.
-        swapPointer(at(kUnitVtable + 8 * kDisconnectSlot),
+        swapPointer(at(g_live.unitVtable + 8 * kDisconnectSlot),
                     reinterpret_cast<void*>(detach),
-                    at(kUnitDisconnect), "restore unit disconnect");
+                    at(g_live.unitDisconnect), "restore unit disconnect");
     }
     return connect;
 }
 
 bool installKitUnitHook() {
+    if (!g_live.kit)
+        return false;
     for (int i = 0; i < kKitClassCount; ++i) {
-        KitUnitClass& item = g_kitClasses[i];
+        const LiveLayout::KitClass& item = g_live.kitClass[i];
         void *connect = nullptr, *disconnect = nullptr;
         if (!safeRead(at(item.vtable + 8 * kConnectSlot), &connect, sizeof(connect)) ||
             !safeRead(at(item.vtable + 8 * kDisconnectSlot), &disconnect, sizeof(disconnect)) ||
@@ -1533,12 +1368,12 @@ bool installKitUnitHook() {
             logLine("validation failed for built-in unit class %d", i);
             return false;
         }
-        item.originalConnect = reinterpret_cast<FnUnit>(connect);
-        item.originalDisconnect = reinterpret_cast<FnUnit>(disconnect);
+        g_kitOriginals[i].connect = reinterpret_cast<FnUnit>(connect);
+        g_kitOriginals[i].disconnect = reinterpret_cast<FnUnit>(disconnect);
     }
     bool connected[kKitClassCount]{}, disconnected[kKitClassCount]{};
     for (int i = 0; i < kKitClassCount; ++i) {
-        KitUnitClass& item = g_kitClasses[i];
+        const LiveLayout::KitClass& item = g_live.kitClass[i];
         disconnected[i] = swapPointer(at(item.vtable + 8 * kDisconnectSlot),
                                       at(item.disconnect), reinterpret_cast<void*>(s_kitDisconnectHooks[i]),
                                       "built-in unit disconnect");
@@ -1547,7 +1382,7 @@ bool installKitUnitHook() {
                                                       "built-in unit connect");
         if (!connected[i]) {
             for (int j = 0; j <= i; ++j) {
-                KitUnitClass& rollback = g_kitClasses[j];
+                const LiveLayout::KitClass& rollback = g_live.kitClass[j];
                 if (connected[j])
                     swapPointer(at(rollback.vtable + 8 * kConnectSlot), reinterpret_cast<void*>(s_kitConnectHooks[j]),
                                 at(rollback.connect), "restore built-in unit connect");
@@ -1564,23 +1399,27 @@ bool installKitUnitHook() {
 template<int Kind>
 bool installDevice() {
     DeviceKind& kind = g_deviceKind[Kind];
+    const LiveLayout::Device& live = g_live.device[Kind];
+    const char* label = kDeviceLabels[Kind];
+    if (!live.found)
+        return false;
     struct Entry {
         uintptr_t where, expected;
         void* replacement;
         const char* name;
     };
     const Entry entries[] = {
-        {kind.processGot, kind.process, reinterpret_cast<void*>(deviceSample<Kind>), "device process"},
-        {kind.initGot, kind.init, reinterpret_cast<void*>(deviceInit<Kind>), "device init"},
-        {kind.jumpGot, kind.jump, reinterpret_cast<void*>(deviceMoment<Kind, 0>), "device jump"},
-        {kind.tempoGot, kind.tempo, reinterpret_cast<void*>(deviceMoment<Kind, 1>), "device tempo"},
-        {kind.transportGot, kind.transport, reinterpret_cast<void*>(deviceMoment<Kind, 2>), "device transport"},
+        {live.processGot, live.process, reinterpret_cast<void*>(deviceSample<Kind>), "device process"},
+        {live.initGot, live.init, reinterpret_cast<void*>(deviceInit<Kind>), "device init"},
+        {live.jumpGot, live.jump, reinterpret_cast<void*>(deviceMoment<Kind, 0>), "device jump"},
+        {live.tempoGot, live.tempo, reinterpret_cast<void*>(deviceMoment<Kind, 1>), "device tempo"},
+        {live.transportGot, live.transport, reinterpret_cast<void*>(deviceMoment<Kind, 2>), "device transport"},
     };
     void* originals[5]{};
     for (int i = 0; i < 5; ++i) {
         if (!safeRead(at(entries[i].where), &originals[i], sizeof(originals[i])) ||
             originals[i] != at(entries[i].expected)) {
-            logLine("validation failed for %s (%s)", kind.label, entries[i].name);
+            logLine("validation failed for %s (%s)", label, entries[i].name);
             return false;
         }
     }
@@ -1597,7 +1436,7 @@ bool installDevice() {
         }
     }
     kind.installed = true;
-    logLine("installed built-in transport hooks: %s", kind.label);
+    logLine("installed built-in transport hooks: %s", label);
     return true;
 }
 
@@ -1613,17 +1452,17 @@ bool installDeviceHooks() {
 }
 
 bool installPluginHooks() {
-    if (g_enabledVst3) {
-        s_vst3Block = reinterpret_cast<FnBlock>(at(kVst3Process));
-        g_vst3Installed = swapPointer(at(kVst3Vtable + 8 * kProcessSlot),
-                                      at(kVst3Process),
+    if (g_enabledVst3 && g_live.vst3) {
+        s_vst3Block = reinterpret_cast<FnBlock>(at(g_live.vst3Process));
+        g_vst3Installed = swapPointer(at(g_live.vst3Vtable + 8 * kProcessSlot),
+                                      at(g_live.vst3Process),
                                       reinterpret_cast<void*>(blockVst3),
                                       "VST3 process");
     }
-    if (g_enabledVst2) {
-        s_vst2Block = reinterpret_cast<FnBlock>(at(kVst2Process));
-        g_vst2Installed = swapPointer(at(kVst2Vtable + 8 * kProcessSlot),
-                                      at(kVst2Process),
+    if (g_enabledVst2 && g_live.vst2) {
+        s_vst2Block = reinterpret_cast<FnBlock>(at(g_live.vst2Process));
+        g_vst2Installed = swapPointer(at(g_live.vst2Vtable + 8 * kProcessSlot),
+                                      at(g_live.vst2Process),
                                       reinterpret_cast<void*>(blockVst2),
                                       "VST2 process");
     }
@@ -1631,22 +1470,12 @@ bool installPluginHooks() {
            (!g_enabledVst2 || g_vst2Installed);
 }
 
-void initialize() {
-    if (isHelperProcess())
-        return;
-    makeDirectories();
-    logLine("starting %s for %s", kVersion, kTarget);
-    loadSettings();
-    if (!validateImage())
-        return;
-    keepFromChildren();
-
+void installPdc() {
     // No audio-side hook is useful without its per-unit latency record. Install
     // the unit pair first, then the format hooks; all failures fail closed.
     g_unitInstalled = installUnitHook();
     if (!g_unitInstalled) {
         logLine("unit hook installation failed; VST hooks were not installed");
-        writeStatus();
         return;
     }
     const bool plugins = installPluginHooks();
@@ -1663,7 +1492,25 @@ void initialize() {
         logLine("one or more VST hooks failed; unaffected formats remain usable");
     if (g_enabledDevices && (!g_devicesInstalled || !g_kitInstalled))
         logLine("built-in transport initialization incomplete; unlinked processors pass through unchanged");
+}
+
+void initialize() {
+    if (!identifyLive(g_live, logLine))
+        return;
+    makeDirectories();
+    logLine("starting %s for %s", kVersion, g_live.name);
+    keepFromChildren();
+    loadSettings();
+    findLiveLayout(g_live, logLine);
+
+    installPdc();
+    // Independent of the hooks above: neither needs the other.
+    if (g_enabledImport || g_measure)
+        g_importInstalled = startImportBoost(g_live, g_dataDir, g_enabledImport, g_measure);
+    logLine("fast project loading: %s", !g_enabledImport ? "disabled" : g_importInstalled ? "yes" : "FAILED");
     writeStatus();
+    if (!g_unitInstalled)
+        return;
     dispatch_async(dispatch_get_main_queue(), ^{
         startTimer();
         Lock lock;
