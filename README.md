@@ -1,6 +1,6 @@
 # PDC Align for Mac
 
-Makes tempo-synced plugins in Ableton Live follow the song position correctly when devices before them add latency.
+Makes tempo-synced plugins in Ableton Live 12 and 13 follow the song position correctly when devices before them add latency. It also makes importing audio faster when the audio buffer is large.
 
 > **Unofficial and experimental.** Not affiliated with, endorsed by or supported by Ableton. It changes how Live behaves in memory while it runs. Use it at your own risk, save your work first, and do not report problems to Ableton that you only see with this patch.
 
@@ -8,13 +8,20 @@ Makes tempo-synced plugins in Ableton Live follow the song position correctly wh
 
 Live delays audio to compensate for plugin latency, but a synced plugin placed *after* a device with latency still gets the current song position. The audio it receives is late, so LFOs, gates, sequencers and other synced effects run ahead of it. PDC Align gives each plugin the position that matches the audio it is processing.
 
+## Faster loading
+
+While it imports audio, Live asks its audio engine for something hundreds of times and each time waits for the next audio buffer. With a large buffer that adds up: at 2048 samples most of the import can be waiting. PDC Align answers those requests right away while the song is stopped, with Live's own code. In a real session at 2048 samples, importing stems took 11 to 13 seconds; a similar import without it took 47. With a small buffer there is little to gain.
+
+You can turn it off in **Settings → Faster project loading**.
+
 ## What works
 
 | | Status |
 |---|---|
 | VST3 plugins | Loads and applies corrections in real sessions |
-| VST2 plugins | Implemented, needs testing |
+| VST2 plugins | Applies corrections; little tested |
 | Auto Pan-Tremolo, Auto Filter, Phaser-Flanger, Echo, Delay, Roar, Shifter, Auto Shift | Basic start, stop, jump and tempo sync; needs testing |
+| Faster loading | Tested with audio imports in Live 13; needs testing in Live 12 |
 | Audio Units, other built-in devices | Not supported |
 
 "Applies corrections" means that the code runs and shifts the timing. It has not been confirmed with a null test yet.
@@ -22,7 +29,9 @@ Live delays audio to compensate for plugin latency, but a synced plugin placed *
 ## Requirements
 
 - A Mac with Apple Silicon and macOS 14 or later
-- **Ableton Live 12.4.15**, exactly this build. Any other build is opened without the patch, because internal addresses change with every update.
+- **Ableton Live 12 or 13**
+
+PDC Align is not tied to one build. It looks for the right places inside Live each time Live starts, so it can keep working after an update. It was tested with **12.4.15** and **13.0b29**; other builds are untested. If a build differs too much, the parts that are not recognized stay off and Live runs normally without them. The window then says that the patch is only partly working. Please report the build if you see that.
 
 **Not every copy may work.** macOS ignores added libraries in apps signed with a hardened runtime that does not allow them. If that happens, the app tells you. Please do not re-sign or modify Live to get around it.
 
