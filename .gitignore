@@ -1,0 +1,8 @@
+build/
+.DS_Store
+*.log
+*.ips
+# Never commit Ableton files or projects
+Live
+*.als
+*.app/
