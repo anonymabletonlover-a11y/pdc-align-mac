@@ -6,12 +6,14 @@
 #include <cstdint>
 
 constexpr int kDeviceKinds = 8;
-constexpr int kKitClassCount = 5;
+constexpr int kKitClassCount = 8;
+constexpr int kNewKitClasses = 5; // the rest only hold older devices
 
 // Slots shared by all device units and modules (the same base classes).
 constexpr int kProcessSlot = 21;
 constexpr int kConnectSlot = 23;
 constexpr int kDisconnectSlot = 24;
+constexpr int kFireSlot = 3; // of a processor that runs at set times
 constexpr int kLatencySlot = 56;
 constexpr int kModuleListSlot = 67;
 
@@ -45,6 +47,14 @@ struct LiveLayout {
     uintptr_t holderVtable = 0, moduleList = 0;
     struct KitClass { uintptr_t vtable, connect, disconnect; } kitClass[kKitClassCount]{};
 
+    // The LFO of the older Auto Pan, Auto Filter, Phaser, Flanger and Frequency
+    // Shifter. Separate processors send it events: one on the beat grid, one
+    // every few samples.
+    bool oldLfo = false;
+    uintptr_t lfoUnit[2]{}, lfoVtable = 0, lfoScheduler = 0;
+    uintptr_t lfoRestart = 0, lfoHold = 0, lfoTick = 0;       // what the LFO receives
+    uintptr_t beatVtable = 0, beatFire = 0, tickVtable = 0, tickFire = 0; // who sends it
+
     struct Device {                  // built-in processors; functions + __got entries
         bool found;
         uintptr_t vtable;
@@ -67,3 +77,4 @@ bool identifyLive(LiveLayout& layout, LayoutLog log);
 void findLiveLayout(LiveLayout& layout, LayoutLog log);
 
 extern const char* const kDeviceLabels[kDeviceKinds];
+extern const char* const kOldDeviceLabels[kKitClassCount]; // by unit class

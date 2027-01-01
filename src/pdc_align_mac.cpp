@@ -35,12 +35,15 @@
 
 namespace {
 
-constexpr const char* kVersion = "1.1.2";
+constexpr const char* kVersion = "1.1.3";
 
 constexpr uintptr_t kModelToSlot = 0x18;
 constexpr uintptr_t kUnitToModule1 = 0x188;
 constexpr uintptr_t kUnitToModule2 = 0x190;
 constexpr uintptr_t kModuleToList = 0x0c8;
+constexpr uintptr_t kUnitToParts = 0x060;     // list of {next, previous, part}
+constexpr uintptr_t kSenderToTarget = 0x10;   // {function, object}, see findOldLfo
+constexpr uintptr_t kBeatToPeriod = 0x30;
 constexpr uintptr_t kHolderToProcessor = 0x18;
 constexpr uintptr_t kProcessorScheduler = 0x30;
 
@@ -51,6 +54,7 @@ bool g_vst2Installed = false;
 bool g_unitInstalled = false;
 bool g_kitInstalled = false;
 bool g_devicesInstalled = false;
+bool g_oldInstalled = false;
 bool g_enabledVst3 = true;
 bool g_enabledVst2 = true;
 bool g_enabledDevices = true;
@@ -357,7 +361,7 @@ struct Shared {
     u32 runs = 0;
 };
 
-enum PluginType : u32 { kVst3 = 1, kVst2 = 2, kLiveDevice = 16 };
+enum PluginType : u32 { kVst3 = 1, kVst2 = 2, kLiveDevice = 16, kOldDevice = 32 };
 
 using FnObj = void (*)(void*);
 using FnInit = void (*)(void*, void*);
@@ -393,6 +397,14 @@ struct DeviceRecord : Shared {
     Moment moments[512]{};
 };
 
+// The LFO of an older device. Events from the beat grid wait here.
+struct LfoRecord : Shared {
+    enum { N = 256 };
+    void* lfo = nullptr;
+    u32 first = 0, nextFree = 0;
+    struct { i64 time; uintptr_t function; } waiting[N]{};
+};
+
 template<class T>
 struct PluginRecord : Shared {
     u32 seen = 0;
@@ -401,6 +413,8 @@ struct PluginRecord : Shared {
 };
 
 size_t recordSize(u32 type) {
+    if (type == kOldDevice)
+        return sizeof(LfoRecord);
     if (type >= kLiveDevice && type < kLiveDevice + kDeviceKinds)
         return sizeof(DeviceRecord);
     return type == kVst3 ? sizeof(PluginRecord<Vst3Time>) : sizeof(PluginRecord<Vst2Time>);
@@ -700,11 +714,21 @@ struct KitLink {
     bool announced = false;
 };
 
+struct LfoLink {
+    enum { N = 8 };
+    void* senders[N]{}; // the processors that send events to the LFO
+    int count = 0;
+    LfoRecord* record = nullptr;
+    bool announced = false;
+};
+
 struct KitUnit {
     void* object = nullptr;
     uintptr_t type = 0;
     KitLink links[8]{};
     int count = 0;
+    const char* oldLabel = nullptr; // set if older devices use this class
+    LfoLink lfo;
     i32 latency = 0;
     int born = 0;
     bool foreign = false; // has processors, but none of the supported kinds
@@ -720,7 +744,19 @@ KitUnit* findKitUnit(void* object) {
     return nullptr;
 }
 
+void unlinkLfo(KitUnit& unit) {
+    LfoLink& link = unit.lfo;
+    for (int i = 0; i < link.count; ++i)
+        g_table->drop(link.senders[i], link.record);
+    if (link.record) {
+        storeShared(&link.record->latency, 0);
+        restRecord(link.record);
+    }
+    link = LfoLink{};
+}
+
 void unlinkKit(KitUnit& unit) {
+    unlinkLfo(unit);
     for (int i = 0; i < unit.count; ++i) {
         KitLink& link = unit.links[i];
         if (link.processor && link.record)
@@ -742,6 +778,83 @@ bool isProcessorModule(void* module) {
     return module && virtualFunction(module, kModuleListSlot) == at(g_live.moduleList);
 }
 
+// Calls visit(processor, class) for the processors of a module.
+template<class Visit>
+void eachProcessor(void* module, Visit visit) {
+    void** list = nullptr;
+    void* ends[2]{};
+    if (!isProcessorModule(module) || !readAt(module, kModuleToList, list) || !list ||
+        !safeRead(list, ends, sizeof(ends)) || !ends[0] || ends[0] > ends[1])
+        return;
+    for (void** entry = static_cast<void**>(ends[0]);
+         entry < static_cast<void**>(ends[1]) && entry < static_cast<void**>(ends[0]) + 64; ++entry) {
+        void *slot = nullptr, *holder = nullptr;
+        void* head[kHolderToProcessor / 8 + 1]{}; // vtable ... processor
+        if (!safeRead(entry, &slot, sizeof(slot)) || !slot ||
+            !safeRead(slot, &holder, sizeof(holder)) || !holder ||
+            !safeRead(holder, head, sizeof(head)) || head[0] != at(g_live.holderVtable))
+            continue;
+        void* processor = head[kHolderToProcessor / 8];
+        if (const uintptr_t type = processor ? classOf(processor) : 0)
+            visit(processor, type);
+    }
+}
+
+// Calls visit(part) for the direct parts of a unit until it returns true.
+template<class Visit>
+void eachPart(void* unit, Visit visit) {
+    u8* const end = static_cast<u8*>(unit) + kUnitToParts;
+    void* node[3]{};
+    if (!safeRead(end, node, sizeof(node)))
+        return;
+    for (int i = 0; i < 512 && node[0] && node[0] != end; ++i)
+        if (!safeRead(node[0], node, sizeof(node)) || !node[2] || visit(node[2]))
+            return;
+}
+
+// The LFO of an older device and everything that sends events to it.
+void* findOldLfo(void* unit, void** senders, int& count) {
+    void *lfoUnit = nullptr, *lfo = nullptr;
+    count = 0;
+    eachPart(unit, [&](void* part) {
+        const uintptr_t type = classOf(part);
+        if (type && (type == g_live.lfoUnit[0] || type == g_live.lfoUnit[1]))
+            lfoUnit = part;
+        return lfoUnit != nullptr;
+    });
+    if (!lfoUnit)
+        return nullptr;
+    int lfos = 0;
+    bool ticks = false;
+    eachPart(lfoUnit, [&](void* part) {
+        eachProcessor(part, [&](void* processor, uintptr_t type) {
+            if (type == g_live.lfoVtable) {
+                lfos += lfo != processor;
+                lfo = processor;
+            } else if ((type == g_live.beatVtable || type == g_live.tickVtable) && count < LfoLink::N) {
+                senders[count++] = processor;
+            }
+        });
+        return false;
+    });
+    int kept = 0;
+    for (int i = 0; i < count; ++i) {
+        void* target[2]{};
+        bool repeated = !safeRead(static_cast<u8*>(senders[i]) + kSenderToTarget, target, sizeof(target));
+        for (int j = 0; j < kept; ++j)
+            repeated |= senders[j] == senders[i];
+        const bool tick = target[0] == at(g_live.lfoTick);
+        if (repeated || target[1] != lfo ||
+            (!tick && target[0] != at(g_live.lfoRestart) && target[0] != at(g_live.lfoHold)))
+            continue;
+        ticks |= tick && classOf(senders[i]) == g_live.tickVtable;
+        senders[kept++] = senders[i];
+    }
+    count = kept;
+    // Waiting events are delivered with the ticks. Without them, change nothing.
+    return lfos == 1 && ticks ? lfo : nullptr;
+}
+
 int findKitProcessors(void* unit, void** processors, int* kinds, bool& foreign) {
     int found = 0;
     foreign = false;
@@ -749,47 +862,59 @@ int findKitProcessors(void* unit, void** processors, int* kinds, bool& foreign) 
     static_assert(kUnitToModule2 == kUnitToModule1 + 8, "adjacent module fields");
     if (!readAt(unit, kUnitToModule1, modules))
         return 0;
-    for (void* module : modules) {
-        if (!isProcessorModule(module))
-            continue;
-        void** list = nullptr;
-        void* ends[2]{};
-        if (!readAt(module, kModuleToList, list) || !list ||
-            !safeRead(list, ends, sizeof(ends)) || !ends[0] || ends[0] > ends[1])
-            continue;
-        for (void** entry = static_cast<void**>(ends[0]);
-             entry < static_cast<void**>(ends[1]) && entry < static_cast<void**>(ends[0]) + 64 && found < 8;
-             ++entry) {
-            void *slot = nullptr, *holder = nullptr;
-            void* head[kHolderToProcessor / 8 + 1]{}; // vtable ... processor
-            if (!safeRead(entry, &slot, sizeof(slot)) || !slot ||
-                !safeRead(slot, &holder, sizeof(holder)) || !holder ||
-                !safeRead(holder, head, sizeof(head)) || head[0] != at(g_live.holderVtable))
-                continue;
-            void* processor = head[kHolderToProcessor / 8];
-            const uintptr_t type = processor ? classOf(processor) : 0;
-            if (!type)
-                continue;
-            bool supported = false;
+    for (void* module : modules)
+        eachProcessor(module, [&](void* processor, uintptr_t type) {
             for (int kind = 0; kind < kDeviceKinds; ++kind) {
-                if (g_deviceKind[kind].installed && type == g_live.device[kind].vtable) {
+                if (!g_deviceKind[kind].installed || type != g_live.device[kind].vtable)
+                    continue;
+                if (found < 8) {
                     processors[found] = processor;
-                    kinds[found] = kind;
-                    ++found;
-                    supported = true;
-                    break;
+                    kinds[found++] = kind;
                 }
+                return;
             }
-            foreign |= !supported;
-        }
-    }
+            foreign = true;
+        });
     foreign &= !found;
     return found;
 }
 
+void linkLfo(KitUnit& unit, i32 late) {
+    void* senders[LfoLink::N]{};
+    int count = 0;
+    void* lfo = findOldLfo(unit.object, senders, count);
+    LfoLink& link = unit.lfo;
+    if (link.record && link.record->lfo == lfo && link.count == count &&
+        !std::memcmp(link.senders, senders, static_cast<size_t>(count) * sizeof(void*)))
+        return;
+    unlinkLfo(unit);
+    if (!lfo)
+        return;
+    auto* record = static_cast<LfoRecord*>(newRecord(kOldDevice));
+    if (!record)
+        return;
+    record->lfo = lfo;
+    storeShared(&record->latency, late);
+    link.record = record;
+    // The ticks come first: an event must never wait without them.
+    for (const uintptr_t type : {g_live.tickVtable, g_live.beatVtable})
+        for (int i = 0; i < count; ++i) {
+            if (classOf(senders[i]) != type)
+                continue;
+            if (!tableConnect(senders[i], record)) {
+                unlinkLfo(unit);
+                return;
+            }
+            link.senders[link.count++] = senders[i];
+        }
+    // Kept in the order of the search, for the comparison above.
+    std::memcpy(link.senders, senders, sizeof(senders));
+    logLine("linked built-in %s LFO %p", unit.oldLabel, lfo);
+}
+
 void refreshKit(KitUnit& unit, bool resolveLinks) {
     // The caller has just verified the class of unit.object.
-    if (!resolveLinks && !unit.count)
+    if (!resolveLinks && !unit.count && !unit.lfo.record)
         return;
     using FnLatency = i32 (*)(void*);
     i32 late = reinterpret_cast<FnLatency>(at(g_live.unitLatency))(unit.object);
@@ -833,6 +958,9 @@ void refreshKit(KitUnit& unit, bool resolveLinks) {
             unit.links[unit.count++] = {processors[j], record, false};
             logLine("linked built-in %s processor %p", kDeviceLabels[kinds[j]], processors[j]);
         }
+        if (g_oldInstalled && unit.oldLabel)
+            linkLfo(unit, late);
+        unit.foreign &= !unit.lfo.record;
     }
 
     unit.latency = late;
@@ -844,6 +972,14 @@ void refreshKit(KitUnit& unit, bool resolveLinks) {
             unit.links[i].announced = true;
             logLine("correcting built-in %s processor %p at %d samples",
                     kDeviceLabels[record->type - kLiveDevice], unit.links[i].processor, late);
+        }
+    }
+    if (LfoRecord* record = unit.lfo.record) {
+        if (loadShared(&record->latency) != late)
+            storeShared(&record->latency, late);
+        if (!unit.lfo.announced && loadShared(&record->runs)) {
+            unit.lfo.announced = true;
+            logLine("correcting built-in %s LFO %p at %d samples", unit.oldLabel, record->lfo, late);
         }
     }
 }
@@ -870,7 +1006,7 @@ void writeStatus() {
                  g_vst2Installed ? "installed" : (g_enabledVst2 ? "FAILED" : "disabled"),
                  g_unitInstalled ? "installed" : "FAILED",
                  !g_enabledDevices ? "disabled" :
-                 (g_kitInstalled && g_devicesInstalled ? "transport installed" : "FAILED / partial, see log"),
+                 (g_kitInstalled && g_devicesInstalled && g_oldInstalled ? "transport installed" : "FAILED / partial, see log"),
                  !g_enabledImport ? "disabled" : g_importInstalled ? "installed" : "FAILED");
     int pending = 0;
     for (int i = 0; i < s_unitCount; ++i) {
@@ -894,6 +1030,10 @@ void writeStatus() {
                          !unit.latency ? "nothing to correct" :
                          loadShared(&record->runs) ? "transport corrected" : "ready, waiting for sound");
         }
+        if (unit.lfo.record)
+            std::fprintf(file, "%9d        %s (built-in)   %s\n", unit.latency, unit.oldLabel,
+                         !unit.latency ? "nothing to correct" :
+                         loadShared(&unit.lfo.record->runs) ? "LFO corrected" : "ready, waiting for a synced LFO");
     }
     std::fprintf(file, "\nPlugin units not yet linked: %d\n", pending);
     if (std::fclose(file) || !text) {
@@ -1021,6 +1161,9 @@ void addedKit(void* object) {
     unit = KitUnit{};
     unit.object = object;
     unit.type = classOf(object);
+    for (int i = 0; i < kKitClassCount; ++i)
+        if (unit.type == g_live.kitClass[i].vtable && kOldDeviceLabels[i][0])
+            unit.oldLabel = kOldDeviceLabels[i];
     unit.born = s_ticks;
     refreshKit(unit, true);
 }
@@ -1049,10 +1192,10 @@ u64 detachKit(void* object, void* a1, void* a2, void* a3,
 // A separate trampoline per vtable preserves the correct original even if a
 // derived unit object has a different runtime vtable.
 FnUnit s_kitConnectHooks[kKitClassCount] = {
-    attachKit<0>, attachKit<1>, attachKit<2>, attachKit<3>, attachKit<4>
+    attachKit<0>, attachKit<1>, attachKit<2>, attachKit<3>, attachKit<4>, attachKit<5>, attachKit<6>, attachKit<7>
 };
 FnUnit s_kitDisconnectHooks[kKitClassCount] = {
-    detachKit<0>, detachKit<1>, detachKit<2>, detachKit<3>, detachKit<4>
+    detachKit<0>, detachKit<1>, detachKit<2>, detachKit<3>, detachKit<4>, detachKit<5>, detachKit<6>, detachKit<7>
 };
 
 // Audio-side block hooks.
@@ -1353,6 +1496,75 @@ void deviceInit(void* device, void* scheduler) {
     }
 }
 
+// Older devices. Their LFO runs freely and is put back to its start by events
+// from the beat grid, which also time the steps of its "Quantize" switch. Only
+// these events are delayed. The LFO's ticks deliver them.
+using FnLfoEvent = void (*)(void*, float);
+using FnBeatFire = double (*)(void*);
+using FnTickFire = i32 (*)(void*);
+FnBeatFire s_beatFire = nullptr;
+FnTickFire s_tickFire = nullptr;
+
+LfoRecord* lfoRecord(void* sender) {
+    auto* record = static_cast<LfoRecord*>(lookup(sender));
+    return record && record->type == kOldDevice && valueAt<void*>(sender, kSenderToTarget + 8) == record->lfo ?
+               record : nullptr;
+}
+
+i64 lfoTime(const LfoRecord* record) {
+    void* scheduler = valueAt<void*>(record->lfo, g_live.lfoScheduler);
+    return scheduler ? valueAt<i64>(reinterpret_cast<FnClockRead>(at(g_live.clockRead))(scheduler), g_live.clockTime) : 0;
+}
+
+void deliverLfoEvent(LfoRecord* record) {
+    const uintptr_t event = record->waiting[record->first++ % LfoRecord::N].function;
+    reinterpret_cast<FnLfoEvent>(at(event))(record->lfo, std::numeric_limits<float>::max());
+}
+
+double beatFire(void* sender) {
+    LfoRecord* record = lfoRecord(sender);
+    const uintptr_t event = reinterpret_cast<uintptr_t>(valueAt<void*>(sender, kSenderToTarget)) -
+                            static_cast<uintptr_t>(g_live.slide);
+    if (!record || (event != g_live.lfoRestart && event != g_live.lfoHold) ||
+        (loadShared(&record->latency) <= 0 && record->first == record->nextFree))
+        return s_beatFire(sender);
+    if (record->nextFree - record->first == LfoRecord::N)
+        deliverLfoEvent(record); // never drop one
+    record->waiting[record->nextFree++ % LfoRecord::N] = {lfoTime(record), event};
+    return valueAt<double>(sender, kBeatToPeriod);
+}
+
+i32 tickFire(void* sender) {
+    LfoRecord* record = lfoRecord(sender);
+    if (record && record->first != record->nextFree) {
+        const i32 late = std::max(0, loadShared(&record->latency));
+        const i64 now = lfoTime(record);
+        while (record->first != record->nextFree) {
+            const i64 age = now - record->waiting[record->first % LfoRecord::N].time;
+            if (age >= 0 && age < late) // a negative age: the clock was reset
+                break;
+            deliverLfoEvent(record);
+            if (late > 0)
+                __atomic_fetch_add(&record->runs, 1u, __ATOMIC_RELEASE);
+        }
+    }
+    return s_tickFire(sender);
+}
+
+bool installOldDevices() {
+    if (!g_live.oldLfo)
+        return false;
+    void *const beat = at(g_live.beatVtable + 8 * kFireSlot), *const tick = at(g_live.tickVtable + 8 * kFireSlot);
+    s_beatFire = reinterpret_cast<FnBeatFire>(at(g_live.beatFire));
+    s_tickFire = reinterpret_cast<FnTickFire>(at(g_live.tickFire));
+    if (!swapPointer(tick, at(g_live.tickFire), reinterpret_cast<void*>(tickFire), "LFO tick"))
+        return false;
+    if (swapPointer(beat, at(g_live.beatFire), reinterpret_cast<void*>(beatFire), "LFO beat event"))
+        return true;
+    swapPointer(tick, reinterpret_cast<void*>(tickFire), at(g_live.tickFire), "restore LFO tick");
+    return false;
+}
+
 bool installUnitHook() {
     if (!g_live.units || !(g_live.vst3 || g_live.vst2 || g_live.kit))
         return false;
@@ -1380,6 +1592,8 @@ bool installKitUnitHook() {
         return false;
     for (int i = 0; i < kKitClassCount; ++i) {
         const LiveLayout::KitClass& item = g_live.kitClass[i];
+        if (!item.vtable)
+            continue;
         void *connect = nullptr, *disconnect = nullptr;
         if (!safeRead(at(item.vtable + 8 * kConnectSlot), &connect, sizeof(connect)) ||
             !safeRead(at(item.vtable + 8 * kDisconnectSlot), &disconnect, sizeof(disconnect)) ||
@@ -1393,6 +1607,8 @@ bool installKitUnitHook() {
     bool connected[kKitClassCount]{}, disconnected[kKitClassCount]{};
     for (int i = 0; i < kKitClassCount; ++i) {
         const LiveLayout::KitClass& item = g_live.kitClass[i];
+        if (!item.vtable)
+            continue;
         disconnected[i] = swapPointer(at(item.vtable + 8 * kDisconnectSlot),
                                       at(item.disconnect), reinterpret_cast<void*>(s_kitDisconnectHooks[i]),
                                       "built-in unit disconnect");
@@ -1505,16 +1721,17 @@ void installPdc() {
     const bool plugins = installPluginHooks();
     if (g_enabledDevices) {
         g_devicesInstalled = installDeviceHooks();
+        g_oldInstalled = installOldDevices();
         g_kitInstalled = installKitUnitHook();
     }
     logLine("unit hook: yes; VST3: %s; VST2: %s; built-ins: %s",
             g_enabledVst3 ? (g_vst3Installed ? "yes" : "FAILED") : "disabled",
             g_enabledVst2 ? (g_vst2Installed ? "yes" : "FAILED") : "disabled",
             !g_enabledDevices ? "disabled" :
-            (g_devicesInstalled && g_kitInstalled ? "transport yes" : "FAILED / partial"));
+            (g_devicesInstalled && g_kitInstalled && g_oldInstalled ? "transport yes" : "FAILED / partial"));
     if (!plugins)
         logLine("one or more VST hooks failed; unaffected formats remain usable");
-    if (g_enabledDevices && (!g_devicesInstalled || !g_kitInstalled))
+    if (g_enabledDevices && (!g_devicesInstalled || !g_kitInstalled || !g_oldInstalled))
         logLine("built-in transport initialization incomplete; unlinked processors pass through unchanged");
 }
 

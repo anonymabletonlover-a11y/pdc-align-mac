@@ -16,6 +16,9 @@
 const char* const kDeviceLabels[kDeviceKinds] = {
     "Auto Pan-Tremolo", "Auto Filter", "Phaser-Flanger", "Echo",
     "Delay", "Roar", "Shifter", "Auto Shift"};
+const char* const kOldDeviceLabels[kKitClassCount] = {
+    "", "Auto Pan (older)", "", "", "Phaser (older)",
+    "Auto Filter (older)", "Flanger (older)", "Frequency Shifter (older)"};
 
 namespace {
 
@@ -195,6 +198,8 @@ constexpr Shape kUnitLatencyShape    = {11, false, 0x9567bd2bdb4c15d6ull};
 constexpr Shape kKitConnectShape     = {97, false, 0x55bf5063491cd634ull};
 constexpr Shape kKitDisconnectShape  = {96, false, 0xe177c7f00af38624ull};
 constexpr Shape kGiveTimeShape       = {8, false, 0xd8e338a9321b79ebull};
+constexpr Shape kBeatFireShape       = {12, false, 0x3a3fed9d70095d0aull};
+constexpr Shape kTickFireShape       = {12, false, 0x56b3228973ac6d0aull};
 // Found by searching all of Live's functions; the rest is checked in place.
 enum { kBlockLengthS, kModuleListS, kDispatcherS, kIsContextS, kTryDrainS, kAudioWaitS, kSearched };
 constexpr Shape kSearch[kSearched] = {
@@ -215,7 +220,7 @@ Range sectionRange(const char* segmentName, const char* name) {
     return {data, data ? data + size : nullptr};
 }
 
-constexpr int kMaxClasses = 40;
+constexpr int kMaxClasses = 48;
 struct Class {
     char name[128];
     uintptr_t text[4], info, vtable; // running addresses
@@ -646,13 +651,46 @@ bool findKit(const int (&classes)[kKitClassCount], int holder, uintptr_t moduleL
         item.vtable = vtable(classes[i]);
         item.connect = entry(item.vtable, kConnectSlot);
         item.disconnect = entry(item.vtable, kDisconnectSlot);
-        if (!item.connect || !item.disconnect || entry(item.vtable, kLatencySlot) != L->unitLatency)
-            return missing("built-in device units");
+        if (!item.connect || !item.disconnect || entry(item.vtable, kLatencySlot) != L->unitLatency) {
+            if (i < kNewKitClasses) return missing("built-in device units");
+            missing(kOldDeviceLabels[i]);
+            item = {};
+        }
     }
     return (L->holderVtable && moduleList &&
             has(function(L->kitClass[0].connect), kKitConnectShape) &&
             has(function(L->kitClass[0].disconnect), kKitDisconnectShape)) ||
            missing("built-in device modules");
+}
+
+// ---- Older built-in devices -------------------------------------------------------
+
+bool findOldLfo(const int (&units)[2], int lfo, int beat, int tick) {
+    for (int i = 0; i < 2; ++i) L->lfoUnit[i] = vtable(units[i]);
+    L->lfoVtable = vtable(lfo);
+    L->beatVtable = vtable(beat);
+    L->tickVtable = vtable(tick);
+    if (!L->lfoUnit[0] || !L->lfoUnit[1] || !L->lfoVtable || !L->beatVtable || !L->tickVtable)
+        return missing("LFO of older devices");
+    // ldp x8,x0,[x0,#0x10]; blr x8: {function, LFO}. Then the time until the next one.
+    L->beatFire = entry(L->beatVtable, kFireSlot);
+    L->tickFire = entry(L->tickVtable, kFireSlot);
+    if (!has(function(L->beatFire), kBeatFireShape) || !has(function(L->tickFire), kTickFireShape))
+        return missing("events of older devices");
+    uintptr_t enable = 0;
+#define PDC_LFO "_ZZN6detail16TMemberFuncTypesIM15OStereoEventLfoFvfEE14SProcessorFuncIXadL_ZNS1_%sEfEEEEPFvPvfEvENUlS6_fE_8__invokeES6_f"
+    if (!symbol(L->lfoRestart, PDC_LFO, "16OnEventRetrigger") || !symbol(L->lfoHold, PDC_LFO, "15OnEventQuantize") ||
+        !symbol(L->lfoTick, PDC_LFO, "10OnEventLfo") || !symbol(enable, PDC_LFO, "11OnRetrigger"))
+        return missing("LFO functions of older devices");
+    // ldr x0,[x19,#scheduler]; bl clockRead
+    const Code code = function(enable);
+    int found = 0;
+    for (int i = 0; i + 1 < code.count; ++i)
+        if (callAt(code, i + 1) == L->clockRead && ldrX(code.at(i)) && rd(code.at(i)) == 0 && rn(code.at(i)) == 19) {
+            L->lfoScheduler = offsetX(code.at(i));
+            ++found;
+        }
+    return found == 1 || missing("LFO clock of older devices");
 }
 
 // ---- Project loading ------------------------------------------------------------
@@ -758,7 +796,11 @@ void findLiveLayout(LiveLayout& layout, LayoutLog log) {
     const int vst2Info = wantClass("14AVstPluginInfo"), holder = wantClass("16OProcessorHolder");
     const int kit[kKitClassCount] = {
         wantClass("24ADeviceKitSampleRateUnit"), wantClass("12AAutoPanUnit"),
-        wantClass("16AAutoFilter2Unit"), wantClass("14AAutoShiftUnit"), wantClass("11APhaserUnit")};
+        wantClass("16AAutoFilter2Unit"), wantClass("14AAutoShiftUnit"), wantClass("11APhaserUnit"),
+        wantClass("15AAutoFilterUnit"), wantClass("12AFlangerUnit"), wantClass("21AFrequencyShifterUnit")};
+    const int lfoUnits[2] = {wantClass("15AAutoPanLfoUnit"), wantClass("19AStereoEventLfoUnit")};
+    const int lfo = wantClass("15OStereoEventLfo"), beat = wantClass("18OQuantizeProcessor");
+    const int tick = wantClass("26OOnOffControlRateProcessor");
     int devices[kDeviceKinds][2]{};
     for (int kind = 0; kind < kDeviceKinds; ++kind)
         for (int spelling = 0; spelling < 2; ++spelling)
@@ -776,6 +818,7 @@ void findLiveLayout(LiveLayout& layout, LayoutLog log) {
     if (layout.clock && layout.units) {
         layout.kit = findKit(kit, holder, found[kModuleListS]);
         if (layout.kit) findDevices(devices, processors);
+        layout.oldLfo = layout.kit && findOldLfo(lfoUnits, lfo, beat, tick);
     }
     layout.import = findImport(found);
     std::free(s_starts);
