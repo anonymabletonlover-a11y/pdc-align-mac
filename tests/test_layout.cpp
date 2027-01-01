@@ -41,9 +41,10 @@ __attribute__((constructor)) static void run() {
     for (int i = 0; i < kDeviceKinds; ++i) {
         const auto& d = l.device[i];
         all &= d.found;
-        print("%s: %d 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx", kDeviceLabels[i], d.found,
+        print("%s: %d 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx", kDeviceLabels[i], d.found,
               d.vtable, d.process, d.processGot, d.init, d.initGot, d.jump, d.jumpGot,
-              d.tempo, d.tempoGot, d.transport, d.transportGot);
+              d.tempo, d.tempoGot, d.transport, d.transportGot,
+              d.wake, d.wakeGot, d.rate, d.rateGot);
     }
     SHOW(giveTime); SHOW(giveTimeSlot); SHOW(audioWait); SHOW(engineGetter); SHOW(ownsAudio);
     SHOW(isContext); SHOW(tryDrain); SHOW(engineRunning); SHOW(engineLock); SHOW(enginePseudo);
