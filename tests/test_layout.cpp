@@ -22,8 +22,8 @@ __attribute__((constructor)) static void run() {
     const auto begin = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     findLiveLayout(l, print);
     print("%s: %.0f ms", l.name, static_cast<double>(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - begin) / 1e6);
-    print("units=%d vst3=%d vst2=%d clock=%d kit=%d import=%d",
-          l.units, l.vst3, l.vst2, l.clock, l.kit, l.import);
+    print("units=%d vst3=%d vst2=%d clock=%d kit=%d oldLfo=%d import=%d",
+          l.units, l.vst3, l.vst2, l.clock, l.kit, l.oldLfo, l.import);
 #define SHOW(field) print(#field " 0x%lx", static_cast<unsigned long>(l.field))
     SHOW(textStart); SHOW(textSize);
     SHOW(unitVtable); SHOW(unitConnect); SHOW(unitDisconnect); SHOW(unitLatency);
@@ -37,7 +37,11 @@ __attribute__((constructor)) static void run() {
     SHOW(clockAnchorPosition); SHOW(clockSize);
     SHOW(holderVtable); SHOW(moduleList);
     for (const auto& k : l.kitClass) print("kitClass 0x%lx 0x%lx 0x%lx", k.vtable, k.connect, k.disconnect);
-    bool all = l.units && l.vst3 && l.vst2 && l.clock && l.kit && l.import;
+    SHOW(lfoUnit[0]); SHOW(lfoUnit[1]); SHOW(lfoVtable); SHOW(lfoScheduler);
+    SHOW(lfoRestart); SHOW(lfoHold); SHOW(lfoTick);
+    SHOW(beatVtable); SHOW(beatFire); SHOW(tickVtable); SHOW(tickFire);
+    bool all = l.units && l.vst3 && l.vst2 && l.clock && l.kit && l.oldLfo && l.import;
+    for (const auto& k : l.kitClass) all &= k.vtable != 0;
     for (int i = 0; i < kDeviceKinds; ++i) {
         const auto& d = l.device[i];
         all &= d.found;
