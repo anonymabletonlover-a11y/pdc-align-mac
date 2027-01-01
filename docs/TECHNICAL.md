@@ -18,7 +18,7 @@ This page describes every change PDC Align makes, so you do not have to read the
 ## The short version
 
 - **On disk, nothing in Live changes.** The app bundle, its signature, your Live preferences and your projects are not modified by the patch.
-- **In memory, up to 55 function pointers are replaced** while Live runs. They then point to PDC Align's functions, which still use Live's original functions for the actual work. None of Live's machine code is rewritten.
+- **In memory, up to 71 function pointers are replaced** while Live runs. They then point to PDC Align's functions, which still use Live's original functions for the actual work. None of Live's machine code is rewritten.
 - **Plugins get an older song position.** Before a plugin processes a block, PDC Align puts the song position from *N* samples ago into the data that Live is about to pass on. *N* is the latency in front of that plugin, as reported by Live. Afterwards the original data is put back.
 - **Eight built-in devices get their start, stop, jump and tempo events later**, by the same *N* samples.
 - **During loading, the main thread waits less.** While the song is stopped, it processes Live's audio queue itself instead of waiting for the next audio buffer.
@@ -45,7 +45,7 @@ C++ programs call many functions through tables of pointers. Replacing one point
 | `OVstMacPlugin`: process one block | 1 | shift the song position for VST2 |
 | `APluginDeviceUnit`: connect, disconnect | 2 | know which plugins exist |
 | Five classes for built-in devices: connect, disconnect | 10 | know which built-in devices exist |
-| Eight built-in devices: process, init, jump, tempo, start/stop | 40 | deliver their events later |
+| Eight built-in devices: process, init, jump, tempo, start/stop, wake, sample rate | 56 | deliver their events later |
 | The callback that Live runs while it waits ("give time") | 1 | faster loading |
 
 Before a pointer is replaced, it must hold exactly the function that the search found. If not, it is left alone. If one pointer of a group cannot be replaced, the ones already changed in that group are put back.
@@ -109,9 +109,19 @@ PDC Align changes when that happens (`deviceMoment`, `serviceDevice`):
 3. For that one call, the device's pointer to Live's scheduler is replaced by a small stand-in that holds the stored clock. The device sees the time that matches its audio. Then the real pointer is put back.
 4. If the latency changes, the device gets one jump event with the corrected position, so that it realigns.
 
+5. When the device wakes up after silence, is switched on, or gets a new sample rate, its own code sets the LFO to Live's current position. PDC Align lets it do that and then sends the same corrective jump before the next audio is processed.
+
 If the latency is 0, events go straight to the device.
 
-The device's own code does all of the actual work. Between events it sees Live's normal clock, which is why the following is **not covered**: LFO drift correction, wake and sleep, Auto Pan preroll, waveform settling, and devices with their own delayed clock such as Beat Repeat.
+**The fix in 1.1.2.** Live has a general class for these devices and a more specific one for each of them, such as `OAutoFilter2Processor`. It only creates the specific ones. Up to 1.1.1, PDC Align looked for the general class, so it never recognized a device and corrected none of them. It now looks for the specific classes and checks that each one is derived from the expected general class.
+
+**Measured.** In Live 12.4.15 and 13.0b29, with 5264 samples of latency in front, the LFO clocks of Auto Pan-Tremolo, Auto Filter, Phaser-Flanger and Delay were read while playing. They were exactly 5264 samples behind Live's clock, also after stop, start and waking from silence, and 0 samples behind with the correction switched off. Echo, Roar, Shifter and Auto Shift get the same events, but had no synced LFO running in that test.
+
+**Reverb** is not in the list because there is nothing to correct. Its functions for jump, tempo and start/stop are empty in both versions. Live already delays its audio correctly.
+
+**Older devices.** Projects from earlier Live versions can contain the previous Auto Pan and Auto Filter. They use different classes and are not corrected.
+
+The device's own code does all of the actual work. Between events it sees Live's normal clock, which is why the following is **not covered**: LFO drift correction, Auto Pan preroll, waveform settling, and devices with their own delayed clock such as Beat Repeat.
 
 ## Faster loading
 
