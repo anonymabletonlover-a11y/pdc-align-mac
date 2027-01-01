@@ -16,7 +16,7 @@ You can turn it off in **Settings → Faster project loading**.
 
 ## What it does to Live
 
-Nothing on disk. While Live runs, PDC Align redirects up to 71 function pointers in memory to its own code, which corrects the song position and speeds up loading. Live's own code is not rewritten. [docs/TECHNICAL.md](docs/TECHNICAL.md) explains every change step by step, with an example in numbers.
+Nothing on disk. While Live runs, PDC Align redirects up to 79 function pointers in memory to its own code, which corrects the song position and speeds up loading. Live's own code is not rewritten. [docs/TECHNICAL.md](docs/TECHNICAL.md) explains every change step by step, with an example in numbers.
 
 ## What works
 
@@ -28,7 +28,7 @@ Nothing on disk. While Live runs, PDC Align redirects up to 71 function pointers
 | Echo, Roar, Shifter, Auto Shift | Recognized and corrected in the same way; the synced LFO itself is not measured yet |
 | Faster loading | Tested with audio imports in Live 13; needs testing in Live 12 |
 | Reverb | Nothing to correct: Live's Reverb does not use the song position or tempo |
-| Older Auto Pan and Auto Filter in projects from earlier Live versions | Not supported; use the current device |
+| Older Auto Pan, Auto Filter, Phaser, Flanger and Frequency Shifter (in projects from earlier Live versions) | New in 1.1.3. Synced LFO measured in Live 12 and 13: it runs as late as the audio, also after stop, start and loop jumps |
 | Audio Units, other built-in devices | Not supported |
 
 "Applies corrections" means that the code runs and shifts the timing. It has not been confirmed with a null test yet.
