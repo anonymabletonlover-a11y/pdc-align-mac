@@ -18,9 +18,10 @@ This page describes every change PDC Align makes, so you do not have to read the
 ## The short version
 
 - **On disk, nothing in Live changes.** The app bundle, its signature, your Live preferences and your projects are not modified by the patch.
-- **In memory, up to 71 function pointers are replaced** while Live runs. They then point to PDC Align's functions, which still use Live's original functions for the actual work. None of Live's machine code is rewritten.
+- **In memory, up to 79 function pointers are replaced** while Live runs. They then point to PDC Align's functions, which still use Live's original functions for the actual work. None of Live's machine code is rewritten.
 - **Plugins get an older song position.** Before a plugin processes a block, PDC Align puts the song position from *N* samples ago into the data that Live is about to pass on. *N* is the latency in front of that plugin, as reported by Live. Afterwards the original data is put back.
 - **Eight built-in devices get their start, stop, jump and tempo events later**, by the same *N* samples.
+- **The LFO of five older devices is restarted later**, also by *N* samples.
 - **During loading, the main thread waits less.** While the song is stopped, it processes Live's audio queue itself instead of waiting for the next audio buffer.
 - **It all ends when Live quits.** Start Live from its own icon and it runs without the patch.
 
@@ -44,8 +45,9 @@ C++ programs call many functions through tables of pointers. Replacing one point
 | `OVst3Plugin`: process one block | 1 | shift the song position for VST3 |
 | `OVstMacPlugin`: process one block | 1 | shift the song position for VST2 |
 | `APluginDeviceUnit`: connect, disconnect | 2 | know which plugins exist |
-| Five classes for built-in devices: connect, disconnect | 10 | know which built-in devices exist |
+| Eight classes for built-in devices: connect, disconnect | 16 | know which built-in devices exist |
 | Eight built-in devices: process, init, jump, tempo, start/stop, wake, sample rate | 56 | deliver their events later |
+| `OQuantizeProcessor`, `OOnOffControlRateProcessor`: send the next event | 2 | restart the LFO of older devices later |
 | The callback that Live runs while it waits ("give time") | 1 | faster loading |
 
 Before a pointer is replaced, it must hold exactly the function that the search found. If not, it is left alone. If one pointer of a group cannot be replaced, the ones already changed in that group are put back.
@@ -119,9 +121,22 @@ If the latency is 0, events go straight to the device.
 
 **Reverb** is not in the list because there is nothing to correct. Its functions for jump, tempo and start/stop are empty in both versions. Live already delays its audio correctly.
 
-**Older devices.** Projects from earlier Live versions can contain the previous Auto Pan and Auto Filter. They use different classes and are not corrected.
-
 The device's own code does all of the actual work. Between events it sees Live's normal clock, which is why the following is **not covered**: LFO drift correction, Auto Pan preroll, waveform settling, and devices with their own delayed clock such as Beat Repeat.
+
+### Older devices
+
+Projects from earlier Live versions can contain the previous Auto Pan, Auto Filter, Phaser, Flanger and Frequency Shifter. Live still runs them with their old code, and they work differently. All five share one LFO class, `OStereoEventLfo`, which never looks at the song position. It runs freely, and two other objects send it events:
+
+- `OOnOffControlRateProcessor` sends a tick every few samples, 16 to 100 depending on the device. Each tick moves the LFO on.
+- `OQuantizeProcessor` sends an event on the beat grid while the song plays. It puts the LFO back to the start of its cycle. A second one times the steps if the LFO's **Quantize** switch is on.
+
+Only the events from the beat grid depend on the song position, so only they are delayed (`beatFire`, `tickFire`). PDC Align stores such an event with its time and delivers it with the first tick that is at least *N* samples later. Up to 256 can wait. If more arrive, the oldest is delivered early. Live's own LFO code does everything else.
+
+Both classes are used in other places too. PDC Align acts only if the object belongs to the LFO of a device that it has linked, and passes everything else straight on. An LFO is linked only if its ticks were found as well, so that no event can be stuck.
+
+**Measured.** In Live 12.4.15 and 13.0b29, one copy of each device was placed before and one after 5120 samples of latency, and the two LFOs were compared at every tick while a loop played. After the start, and after stopping and starting again, the later copy did exactly what the earlier one had done 5120 samples before. Auto Filter's ticks are 100 samples apart, so it matched to within one tick. With the correction switched off, both copies ran at the same time.
+
+**Not covered:** a tempo change alters the speed of this LFO at once, *N* samples early. The next event from the beat grid puts that right. After a latency change, too, the LFO is realigned at its next restart, which can take one LFO cycle.
 
 ## Faster loading
 
@@ -149,8 +164,8 @@ Buffer sizes, file reading, the messages themselves and the conditions that Live
 There is no table of builds or addresses. `src/live_layout.cpp` searches the loaded program at every start. In tests this took between 0.15 and 0.6 seconds.
 
 - **Classes** are found by name. C++ programs contain type information with class names, and it leads to the class's table of functions.
-- **Built-in device functions** are found by their exported symbol names.
-- **Twelve other functions** are recognized by a fingerprint. This is a hash of the function's instructions, without the parts that depend on where the code was linked. For three of them, object offsets and small constants are left out as well and checked separately. All twelve fingerprints are the same in both tested versions.
+- **Built-in device and LFO functions** are found by their exported symbol names.
+- **Fourteen other functions** are recognized by a fingerprint. This is a hash of the function's instructions, without the parts that depend on where the code was linked. For three of them, object offsets and small constants are left out as well and checked separately. All fourteen fingerprints are the same in both tested versions.
 - **Field offsets** tell where a value is inside an object. Some differ between versions, so they are read from Live's own instructions that use them:
 
 | Field | Live 12.4.15 | Live 13.0b29 |
@@ -171,6 +186,7 @@ Where possible, several instructions must agree on an offset. Everything must be
 | Live's clock | Built-in devices and faster loading |
 | The classes for built-in devices | All built-in devices |
 | One built-in device | That device |
+| The LFO of the older devices | All older devices |
 | The audio queue | Faster loading |
 
 The log then says `not recognized in this Live`, `status.txt` shows `FAILED` for that part, and the app says that the patch is only partly working. Live itself runs normally without that part.
