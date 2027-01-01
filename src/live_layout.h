@@ -50,6 +50,7 @@ struct LiveLayout {
         uintptr_t vtable;
         uintptr_t process, processGot, init, initGot;
         uintptr_t jump, jumpGot, tempo, tempoGot, transport, transportGot;
+        uintptr_t wake, wakeGot, rate, rateGot; // these set the position again
     } device[kDeviceKinds]{};
 
     bool import = false;             // waits of the main thread for the audio queue

@@ -35,7 +35,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "1.1.1";
+constexpr const char* kVersion = "1.1.2";
 
 constexpr uintptr_t kModelToSlot = 0x18;
 constexpr uintptr_t kUnitToModule1 = 0x188;
@@ -368,6 +368,8 @@ struct DeviceKind {
     FnObj originalJump = nullptr;
     FnObj originalTempo = nullptr;
     FnObj originalTransport = nullptr;
+    FnObj originalWake = nullptr;
+    FnObj originalRate = nullptr;
     bool installed = false;
 };
 DeviceKind g_deviceKind[kDeviceKinds];
@@ -1317,10 +1319,27 @@ void deviceSample(void* device) {
     DeviceRecord* record = deviceRecord<Kind>(device);
     if (record) {
         const i32 late = loadShared(&record->latency);
-        if (!record->have || late != record->late || record->firstMoment != record->nextFree)
+        if (!record->have || record->first || late != record->late || record->firstMoment != record->nextFree)
             serviceDevice<Kind>(record, device);
     }
     g_deviceKind[Kind].originalProcess(device);
+}
+
+// Switched on, or woken by sound after silence: Live starts the device at the
+// current song position. The next sample sets the delayed position again.
+template<int Kind>
+void deviceWake(void* device) {
+    g_deviceKind[Kind].originalWake(device);
+    if (DeviceRecord* record = deviceRecord<Kind>(device))
+        record->first = true;
+}
+
+// Stored events count in samples of the old rate. Start over.
+template<int Kind>
+void deviceRate(void* device) {
+    g_deviceKind[Kind].originalRate(device);
+    if (DeviceRecord* record = deviceRecord<Kind>(device))
+        record->have = false;
 }
 
 template<int Kind>
@@ -1414,9 +1433,12 @@ bool installDevice() {
         {live.jumpGot, live.jump, reinterpret_cast<void*>(deviceMoment<Kind, 0>), "device jump"},
         {live.tempoGot, live.tempo, reinterpret_cast<void*>(deviceMoment<Kind, 1>), "device tempo"},
         {live.transportGot, live.transport, reinterpret_cast<void*>(deviceMoment<Kind, 2>), "device transport"},
+        {live.wakeGot, live.wake, reinterpret_cast<void*>(deviceWake<Kind>), "device wake"},
+        {live.rateGot, live.rate, reinterpret_cast<void*>(deviceRate<Kind>), "device sample rate"},
     };
-    void* originals[5]{};
-    for (int i = 0; i < 5; ++i) {
+    constexpr int count = sizeof(entries) / sizeof(entries[0]);
+    void* originals[count]{};
+    for (int i = 0; i < count; ++i) {
         if (!safeRead(at(entries[i].where), &originals[i], sizeof(originals[i])) ||
             originals[i] != at(entries[i].expected)) {
             logLine("validation failed for %s (%s)", label, entries[i].name);
@@ -1428,7 +1450,9 @@ bool installDevice() {
     kind.originalJump = reinterpret_cast<FnObj>(originals[2]);
     kind.originalTempo = reinterpret_cast<FnObj>(originals[3]);
     kind.originalTransport = reinterpret_cast<FnObj>(originals[4]);
-    for (int i = 0; i < 5; ++i) {
+    kind.originalWake = reinterpret_cast<FnObj>(originals[5]);
+    kind.originalRate = reinterpret_cast<FnObj>(originals[6]);
+    for (int i = 0; i < count; ++i) {
         if (!swapPointer(at(entries[i].where), originals[i], entries[i].replacement, entries[i].name)) {
             for (int j = 0; j < i; ++j)
                 swapPointer(at(entries[j].where), entries[j].replacement, originals[j], "restore device callback");

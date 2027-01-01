@@ -215,7 +215,7 @@ Range sectionRange(const char* segmentName, const char* name) {
     return {data, data ? data + size : nullptr};
 }
 
-constexpr int kMaxClasses = 32;
+constexpr int kMaxClasses = 40;
 struct Class {
     char name[128];
     uintptr_t text[4], info, vtable; // running addresses
@@ -561,7 +561,20 @@ constexpr const char* kDeviceNames[kDeviceKinds][2] = {
     {"5delay11DelayDevice", nullptr}, {"4roar10RoarDevice", nullptr},
     {"7shifter13ShifterDevice", nullptr}, {"10auto_shift15AutoShiftDevice", nullptr}};
 
+// Live never creates the processor template itself, only this class derived from
+// it. An object's vtable is the one of the derived class.
+constexpr const char* kProcessorNames[kDeviceKinds] = {
+    "18OAutoPan2Processor", "21OAutoFilter2Processor", "19OPhaserNewProcessor", "14OEchoProcessor",
+    "15ODelayProcessor", "14ORoarProcessor", "17OShifterProcessor", "19OAutoShiftProcessor"};
+
+// Single inheritance type information: {vtable, name, base type}.
+bool derives(int derived, int base) {
+    const uintptr_t info = s_class[derived].info;
+    return info && s_class[base].info && reinterpret_cast<const uintptr_t*>(info)[2] == s_class[base].info;
+}
+
 struct Binding { uintptr_t* function; uintptr_t* got; int found; };
+constexpr int kDeviceFunctions = 7;
 
 bool symbol(uintptr_t& place, const char* format, const char* part) {
     char name[320];
@@ -573,8 +586,8 @@ bool symbol(uintptr_t& place, const char* format, const char* part) {
     return true;
 }
 
-void findDevices(const int (&classes)[kDeviceKinds][2]) {
-    Binding wanted[kDeviceKinds * 5]{};
+void findDevices(const int (&classes)[kDeviceKinds][2], const int (&processors)[kDeviceKinds]) {
+    Binding wanted[kDeviceKinds * kDeviceFunctions]{};
     for (int kind = 0; kind < kDeviceKinds; ++kind) {
         LiveLayout::Device& device = L->device[kind];
         for (int spelling = 0; spelling < 2; ++spelling) {
@@ -584,6 +597,8 @@ void findDevices(const int (&classes)[kDeviceKinds][2]) {
 #define PDC_CALLBACK "_ZN7ableton7utility6detail13CallbackTypesI" PDC_KIT "NS_7devices%sEEvJEE14CallMemberFuncIXadL_ZNS7_"
             if (!symbol(device.process, "_ZN" PDC_KIT "N7ableton7devices%sEE8CalcMainEv", part) ||
                 !symbol(device.init, "_ZN" PDC_KIT "N7ableton7devices%sEE4InitEP10OScheduler", part) ||
+                !symbol(device.wake, "_ZN" PDC_KIT "N7ableton7devices%sEE10UpdateOutXEv", part) ||
+                !symbol(device.rate, "_ZN" PDC_KIT "N7ableton7devices%sEE19OnSampleRateChangedEv", part) ||
                 !symbol(device.jump, PDC_CALLBACK "14OnBeatTimeJumpEvEEEEvPv", part) ||
                 !symbol(device.tempo, PDC_CALLBACK "14OnTempoChangedEvEEEEvPv", part) ||
                 !symbol(device.transport, PDC_CALLBACK "30OnTransportPlayingStateChangedEvEEEEvPv", part))
@@ -593,15 +608,17 @@ void findDevices(const int (&classes)[kDeviceKinds][2]) {
             bool reads = false;
             for (int i = 0; i < 8 && i + 1 < jump.count; ++i)
                 reads |= jump.at(i) == 0xf9401800 && callAt(jump, i + 1) == L->clockRead;
-            device.vtable = vtable(classes[kind][spelling]);
-            device.found = reads && device.vtable;
+            device.vtable = vtable(processors[kind]);
+            device.found = reads && device.vtable && derives(processors[kind], classes[kind][spelling]);
         }
-        Binding* own = wanted + kind * 5;
+        Binding* own = wanted + kind * kDeviceFunctions;
         own[0] = {&device.process, &device.processGot, 0};
         own[1] = {&device.init, &device.initGot, 0};
         own[2] = {&device.jump, &device.jumpGot, 0};
         own[3] = {&device.tempo, &device.tempoGot, 0};
         own[4] = {&device.transport, &device.transportGot, 0};
+        own[5] = {&device.wake, &device.wakeGot, 0};
+        own[6] = {&device.rate, &device.rateGot, 0};
     }
     const Range got = sectionRange("__DATA_CONST", "__got");
     for (auto* p = reinterpret_cast<const uintptr_t*>(got.begin);
@@ -615,8 +632,8 @@ void findDevices(const int (&classes)[kDeviceKinds][2]) {
             }
     }
     for (int kind = 0; kind < kDeviceKinds; ++kind) {
-        for (int i = 0; i < 5; ++i)
-            L->device[kind].found &= wanted[kind * 5 + i].found == 1;
+        for (int i = 0; i < kDeviceFunctions; ++i)
+            L->device[kind].found &= wanted[kind * kDeviceFunctions + i].found == 1;
         if (!L->device[kind].found) missing(kDeviceLabels[kind]);
     }
 }
@@ -747,6 +764,8 @@ void findLiveLayout(LiveLayout& layout, LayoutLog log) {
         for (int spelling = 0; spelling < 2; ++spelling)
             if (kDeviceNames[kind][spelling])
                 devices[kind][spelling] = wantClass(PDC_KIT "N7ableton7devices%sEE", kDeviceNames[kind][spelling]);
+    int processors[kDeviceKinds]{};
+    for (int kind = 0; kind < kDeviceKinds; ++kind) processors[kind] = wantClass(kProcessorNames[kind]);
     findClasses();
 
     layout.blockLength = found[kBlockLengthS];
@@ -756,7 +775,7 @@ void findLiveLayout(LiveLayout& layout, LayoutLog log) {
     layout.clock = findClock();
     if (layout.clock && layout.units) {
         layout.kit = findKit(kit, holder, found[kModuleListS]);
-        if (layout.kit) findDevices(devices);
+        if (layout.kit) findDevices(devices, processors);
     }
     layout.import = findImport(found);
     std::free(s_starts);
