@@ -16,7 +16,7 @@ You can turn it off in **Settings → Faster project loading**.
 
 ## What it does to Live
 
-Nothing on disk. While Live runs, PDC Align redirects up to 55 function pointers in memory to its own code, which corrects the song position and speeds up loading. Live's own code is not rewritten. [docs/TECHNICAL.md](docs/TECHNICAL.md) explains every change step by step, with an example in numbers.
+Nothing on disk. While Live runs, PDC Align redirects up to 71 function pointers in memory to its own code, which corrects the song position and speeds up loading. Live's own code is not rewritten. [docs/TECHNICAL.md](docs/TECHNICAL.md) explains every change step by step, with an example in numbers.
 
 ## What works
 
@@ -24,11 +24,16 @@ Nothing on disk. While Live runs, PDC Align redirects up to 55 function pointers
 |---|---|
 | VST3 plugins | Loads and applies corrections in real sessions |
 | VST2 plugins | Applies corrections; little tested |
-| Auto Pan-Tremolo, Auto Filter, Phaser-Flanger, Echo, Delay, Roar, Shifter, Auto Shift | Basic start, stop, jump and tempo sync; needs testing |
+| Auto Pan-Tremolo, Auto Filter, Phaser-Flanger, Delay | Synced LFO measured in Live 12 and 13: it runs exactly as late as the audio, also after stop, start and silence |
+| Echo, Roar, Shifter, Auto Shift | Recognized and corrected in the same way; the synced LFO itself is not measured yet |
 | Faster loading | Tested with audio imports in Live 13; needs testing in Live 12 |
+| Reverb | Nothing to correct: Live's Reverb does not use the song position or tempo |
+| Older Auto Pan and Auto Filter in projects from earlier Live versions | Not supported; use the current device |
 | Audio Units, other built-in devices | Not supported |
 
 "Applies corrections" means that the code runs and shifts the timing. It has not been confirmed with a null test yet.
+
+**Before 1.1.2, built-in devices were not corrected at all**, although the app listed them as supported. See [the technical page](docs/TECHNICAL.md#built-in-devices).
 
 ## Requirements
 
